@@ -3,6 +3,7 @@
 Implemented units: LIBERO data preparation/contracts, a fixed image/text snapshot,
 `0_prepare_libero.py`, `1_train_retriever.py`, and `2_build_memory.py`.
 The `RAPi05` model unit adds demo-prefix conditioning to the native policy.
+`objectives.py` adds retrieved-action flow initialization and the adherence loss.
 Subsequent units will add `3_train_ravla.py` and `4_serve_ravla.py`, following the
 original RA-VLA workflow.
 See the [implementation plan](../../docs/ravla_pi05_implementation_plan.md).
@@ -491,8 +492,8 @@ methods. The wrapper bypasses the base constructor's compiled sampling attribute
 compilation is left to a later integration layer. `forward()` follows native
 training preprocessing (`train=True`), including its image augmentations.
 For deterministic diagnostic forwards, use `predict_velocity(..., train=False)`.
-The objective remains Gaussian flow matching; retrieved-action initialization
-and adherence loss belong to the next unit.
+The wrapper's own forward keeps Gaussian flow matching. The RA objective helpers
+below add retrieved-action initialization and adherence loss.
 
 Useful lower-level APIs are `encode_prefix`, `velocity_from_prefix`, `build_cache`
 and `velocity_from_cache`. In eval mode, `build_cache` computes prefix K/V once;
@@ -557,6 +558,135 @@ from openpi.rag.retriever import ActionAwareRetriever
 
 retriever = ActionAwareRetriever.from_pretrained("checkpoints/rag/retriever/smoke", device="cuda")
 keys = retriever(prefix)  # prefix and retriever must be on the same device
+```
+
+## RA objective and retrieved initialization
+
+Use `compute_ra_loss` and `sample_ra_actions` for the full RA method. The existing
+`RAPi05.forward`/`sample_actions` interfaces keep their Gaussian behavior for the
+prefix-only baseline. Script 3 will connect the RA objective helpers to a trainer.
+
+```python
+import random
+from openpi.rag.objectives import RAObjectiveConfig, compute_ra_loss, sample_ra_actions
+
+objective = RAObjectiveConfig(
+    prefix_conditioning=True,
+    retrieved_initialization=True,
+    adherence=True,
+    margin=0.01,
+    adherence_weight=0.1,
+)
+model.train()
+result = compute_ra_loss(
+    model, batch.observation, batch.actions, batch.action_mask, context,
+    config=objective, rng=random.Random(0),
+)
+result.loss.backward()
+metrics = result.metrics()  # loss, mse_loss, margin_loss, irrelevant_mse
+
+model.eval()
+actions = sample_ra_actions(
+    model, batch.actions.device, batch.observation, context,
+    config=objective, num_steps=10,
+)
+```
+
+In a trainer, keep one RNG instance across steps and checkpoint its state. The
+example creates an RNG for a single call. The mask in `compute_ra_loss` is the
+query's valid action/time mask. Online sampling does not need query future actions
+or their padding mask: it infers physical action dimensions from the demos.
+
+### Flow and masks
+
+The source `b` is a coordinate-wise mean over **valid** retrieved action entries.
+An uncovered valid query entry uses Gaussian fallback; invalid query entries are
+zero. Invalid target entries are canonicalized to zero before interpolation.
+The retrieved prior is constant for differentiation, while the same demo actions
+remain inputs to the learned prefix action projection.
+
+Keep pi0.5's native time direction:
+
+```text
+x_t = t*b + (1-t)*a
+target_velocity = b-a
+t=1: source b; t=0: target a; Euler dt=-1/num_steps
+```
+
+With retrieved initialization, optional `noise` supplies fallback for entries
+uncovered by all demos. With Gaussian initialization, it is the native flow source.
+`retrieved_action_source` exposes the source and its coverage mask for inspection.
+Inference can accept an explicit action mask when validity is known independently
+of query futures; otherwise it extends the demo action-dimension mask over H.
+
+### Adherence and negatives
+
+Relevant and irrelevant predictions share one preprocessed/encoded current prefix,
+the same state, source, noisy actions, timestep and target. `RAPi05.condition_prefix`
+attaches each demo context to that common prefix without modifying it. Only demo
+conditioning changes between branches. Both MSE terms retain gradients:
+
+```text
+L_rel[i]   = mean((v_rel - target)^2 over valid positions of example i)
+L_irrel[i] = mean((v_irrel - target)^2 over the same positions)
+L = mean(L_rel) + weight * mean(relu(margin + L_rel - L_irrel))
+```
+
+Per-example normalization gives equal weight to examples with different terminal
+padding. Original RA-VLA uses a global valid-position mean for its base MSE;
+these coincide when valid counts match. Invalid NaN payloads are masked before
+squaring. Empty target masks or non-finite valid entries raise an error.
+
+`sample_negative_context` chooses another complete context, preferring a different
+dataset-local task. It selects observations, actions, masks, keys, scores and source
+references together. Distinct same-task contexts are a fallback. Source references
+are required for adherence, and fully padded demos are ignored for context identity.
+Identical demo sets cannot be negatives. A singleton or duplicate-only batch needs
+an explicit `negative_context` (one context per query) or an external `negative_pool`.
+There is no self-pair fallback. Explicit negatives must also be distinct.
+
+The defaults `margin=0.01`, `adherence_weight=0.1` follow original RA-VLA script 3.
+The margin still needs validation for pi0.5's quantile-normalized loss scale.
+Adherence requires prefix conditioning; setting adherence off or weight zero skips
+the irrelevant forward and permits singleton batches. The flags support these
+ablations:
+
+| Variant | Prefix | Retrieved source | Adherence |
+| --- | --- | --- | --- |
+| Gaussian baseline | false | false | false |
+| Prefix only | true | false | false |
+| Retrieved source only | false | true | false |
+| Prefix + retrieved source | true | true | false |
+| Full RA | true | true | true |
+
+`RALossOutput` returns scalar losses, per-example relevant/irrelevant MSE, source,
+`x_t`, target velocity, timestep, source coverage and negative-pool row indices.
+Its `.metrics()` method returns detached Python scalars. Configure/save
+`RAObjectiveConfig` separately from the architecture's `DemoPrefixConfig`.
+
+### Verification
+
+The objective unit adds **17 CPU tests** for flow endpoints/sign, mask-aware means,
+Gaussian fallback, paired negatives, singleton/pool handling, shared branch inputs,
+active/inactive hinge gradients, padding and ablations. Full RAG regression:
+**114 passed, 5 manual tests skipped**.
+
+The real GPU smoke passed in allocation 71656 on H100 80 GB, using `pi05_base`, the
+750-step retriever, full train memory and two real LIBERO queries. It verifies
+relevant/irrelevant gradient coefficients, frozen-VLM gradients, finite projection
+gradients and action sampling starting at the exact training source. Peak allocated
+VRAM was about **37.08 GiB** for this two-branch, batch-2 backward probe. It uses
+margin **100 only to force an active hinge in the gradient test**; the default
+margin remains 0.01. Reports are at `data/rag/pi05_objectives_smoke_71656/`.
+This is a pipeline/gradient test; no RA policy has been trained or evaluated yet.
+
+```bash
+JAX_PLATFORMS=cpu \
+OPENPI_PI05_TORCH_CHECKPOINT="$PWD/checkpoints/pi05_base_pytorch" \
+OPENPI_RAG_MEMORY_PATH="$PWD/data/rag/gos_to_long/train" \
+OPENPI_RAG_RETRIEVER_CHECKPOINT="$PWD/checkpoints/rag/retriever/gos_to_long" \
+.venv-ravla/bin/python -m pytest \
+  src/openpi/rag/objectives_test.py::test_real_ra_objective_gpu_smoke -q -ra
 ```
 
 ## Checks

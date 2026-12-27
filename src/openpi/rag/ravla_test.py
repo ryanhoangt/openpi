@@ -105,6 +105,10 @@ def _observation(batch_size=2, token_len=4):
 
 @pytest.fixture
 def tiny_policy(monkeypatch):
+    return make_tiny_policy(monkeypatch)
+
+
+def make_tiny_policy(monkeypatch):
     def get_config(variant):
         width = 64 if variant == "gemma_2b" else 32
         return gemma.Config(width=width, depth=2, mlp_dim=width * 2, num_heads=8, num_kv_heads=1, head_dim=8)
@@ -121,6 +125,10 @@ def tiny_policy(monkeypatch):
 
 @pytest.fixture
 def context(tiny_policy):
+    return make_demo_context()
+
+
+def make_demo_context():
     prefix = torch.randn(2, 1, 6, 64)
     token_mask = torch.tensor([[[True, True, True, False, False, False]]] * 2)
     actions = torch.randn(2, 1, 3, 32)

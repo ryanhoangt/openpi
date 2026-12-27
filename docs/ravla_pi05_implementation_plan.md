@@ -1,8 +1,8 @@
 # Kế hoạch triển khai RA-VLA trên π₀.₅ / LIBERO
 
-Trạng thái: bước 1 đã commit ở `cb95f5c`, bước 2 ở `a65895e`, bước 3 ở `3d9bc55`.
-Bước 4 đã triển khai và kiểm tra CPU + GPU với weights thật, đang chờ review;
-chưa stage/commit.
+Trạng thái: bước 1 đã commit ở `cb95f5c`, bước 2 ở `a65895e`, bước 3 ở `3d9bc55`,
+bước 4 ở `493d601`. Bước 5 đã triển khai và kiểm tra CPU + GPU với weights thật;
+đang chờ review, chưa stage/commit.
 Xem [hướng dẫn sử dụng](../scripts/rag/README.md).
 
 Kiểm tra ngày 2026-12-27 trong `.venv-ravla`, trên H100 80 GB / 8 CPU / 64 GB RAM:
@@ -83,8 +83,8 @@ Gaussian Euler direction, serialization và LeRobot → memory → retrieval →
 Manual GPU test được chạy bổ sung trên session 71656, xem kết quả bên dưới.
 Regression toàn bộ RAG trên session CPU này: **97 tests pass, 4 manual tests
 skip**, trong 39 giây. Ruff check/format và git diff check pass. Thay đổi bước 4
-chỉ gồm model adapter, tests và tài liệu; chưa sửa baseline model/Transformers
-patches, chưa stage/commit. Session 71637 của người dùng được giữ nguyên.
+chỉ gồm model adapter, tests và tài liệu; không sửa baseline model/Transformers
+patches. Phần này đã commit ở `493d601`; session 71637 được giữ nguyên sau tests.
 
 GPU smoke trên H100 80 GB / 8 CPUs / 64 GB RAM, session 71656: **1 test pass**
 với `pi05_base`, context lấy từ full train memory, batch 1 / K=1 / prefix 1.946 tokens.
@@ -101,6 +101,28 @@ control; FP32 kiểm tra chặt `atol=rtol=1e-4`. Không thay đổi model runti
 vượt test. Artifacts tại `data/rag/pi05_prefix_smoke_71656/`; query observations
 synthetic, demo context/weights thật; chưa đánh giá policy quality/task success.
 Allocation 71656 của người dùng được giữ nguyên sau test.
+
+Bước 5 bổ sung `rag/objectives.py`: `compute_ra_loss`, `sample_ra_actions`,
+masked retrieved-action mean/source, negative-context sampler và config ablations.
+Thời gian theo native pi0.5: `x_t=t*b+(1-t)*a`, target `b-a`, sampler đi 1→0.
+Mean chỉ tính các demo entries hợp lệ; query entries không có demo coverage dùng
+Gaussian fallback, invalid target entries về 0. Relevant/irrelevant branches
+chia sẻ current prefix được preprocess/encode một lần, state, x_t, time và target.
+Thêm `condition_prefix` để gắn context riêng mà không encode lại current query.
+Hinge giữ gradient cả hai MSE branches; tính MSE per-example trên valid entries.
+Negative sampler ưu tiên task khác và giữ nguyên pairing obs/actions/masks/refs;
+batch singleton/duplicate cần negative pool/context rõ ràng. Default margin 0.01,
+weight 0.1 theo script 3 RA-VLA gốc; margin cần kiểm chứng theo scale pi0.5.
+
+Kiểm chứng bước 5: **17 tests mới pass**; full CPU regression **114 pass, 5 manual
+skip** (36,9 giây). GPU smoke **1 pass** trên 71656, H10080: pi05_base + retriever
+750-step + full train memory + 2 real LIBERO queries, finite backward và sampler.
+Relevant/irrelevant gradient coefficients đúng; frozen VLM không gradients;
+sampler bắt đầu đúng source train (max error 0). Peak allocated VRAM 37,08 GiB
+cho batch 2 với cả hai graphs. Test dùng margin 100 để ép hinge active cho kiểm
+tra gradient; default vẫn 0.01. Reports tại `data/rag/pi05_objectives_smoke_71656`.
+Chưa có RA policy training/evaluation hay script 3; đây là unit objective/source.
+Ruff check/format, diff check pass; chưa stage/commit, giữ nguyên allocation user.
 
 ## Phạm vi và giả định cho bản đầu
 

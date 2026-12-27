@@ -122,8 +122,13 @@ class RAPi05(nn.Module):
         self, images, image_masks, tokens, token_masks, *, context: DemoContextBatch | None = None
     ) -> PrefixEmbeddings:
         embeddings, pad_mask, attention_groups = self.policy.embed_prefix(images, image_masks, tokens, token_masks)
+        return self.condition_prefix(PrefixEmbeddings(embeddings, pad_mask, attention_groups), context)
+
+    def condition_prefix(self, prefix: PrefixEmbeddings, context: DemoContextBatch | None = None) -> PrefixEmbeddings:
+        """Attach demos to an already encoded current observation, without mutating it."""
         if context is None:
-            return PrefixEmbeddings(embeddings, pad_mask, attention_groups)
+            return prefix
+        embeddings, pad_mask = prefix.embeddings, prefix.pad_mask
         demos, demo_mask = self._demo_tokens(
             context, batch_size=len(embeddings), device=embeddings.device, dtype=embeddings.dtype
         )
