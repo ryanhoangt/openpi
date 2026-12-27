@@ -1,8 +1,9 @@
 # RA-VLA on pi0.5: data, encoding and retriever training
 
 Implemented units: LIBERO data preparation/contracts, a fixed image/text snapshot,
-`0_prepare_libero.py`, and `1_train_retriever.py`. Subsequent units will add `2_build_memory.py`,
-`3_train_ravla.py`, and `4_serve_ravla.py`, following the original RA-VLA workflow.
+`0_prepare_libero.py`, `1_train_retriever.py`, and `2_build_memory.py`.
+Subsequent units will add `3_train_ravla.py` and `4_serve_ravla.py`, following the
+original RA-VLA workflow.
 See the [implementation plan](../../docs/ravla_pi05_implementation_plan.md).
 
 ## Environment
@@ -294,6 +295,146 @@ retriever/
 The script preserves the base checkpoint's SHA-256 identity. Norm stats and split
 hashes refer to the artifacts actually saved in the output directory. These
 files are the inputs to the next `2_build_memory.py` unit.
+
+## Script 2: build demonstration memory
+
+The retriever must have finished training: the script requires `completed.json`
+and the saved weights/config as well as their split/normalization metadata. It
+rejects a different base checkpoint, model configuration, split, normalization,
+column schema or unsupported preprocessing before loading the large snapshot.
+The selected partition's dataset IDs/roots must be supplied exactly once.
+
+As in original RA-VLA's `get_key_frames`, selection samples trajectories per task
+with a seeded RNG, then takes frames `0, stride, 2*stride, ...`. Defaults are
+**3 demos/task, stride 4**, with batch size 4. Every task in the selected partition
+is covered. Train memory requires at least two support episodes per task so each
+selected demonstration has another demonstration available during policy training.
+The script writes the exact chosen IDs to `support.json`. Pass a previously saved
+`--support-manifest-path /path/to/support.json` to reproduce an explicit selection;
+that manifest supplies its own partition, stride, seed and episode IDs.
+
+Train memory for the prepared fold (inside an allocation, after script 1 finishes):
+
+```bash
+RAVLA_DATASETS=/mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA/ra-vla-official-assets/ravla_code/ravla_code_no_model/datasets
+JAX_PLATFORMS=cpu .venv-ravla/bin/python scripts/rag/2_build_memory.py \
+  --retriever-path checkpoints/rag/retriever/gos_to_long \
+  --memory-path data/rag/gos_to_long/train \
+  --dataset-ids ravla/libero_spatial ravla/libero_object ravla/libero_goal \
+  --dataset-paths "$RAVLA_DATASETS/libero_spatial" "$RAVLA_DATASETS/libero_object" "$RAVLA_DATASETS/libero_goal" \
+  --partition train --device cuda
+```
+
+Held-out support memory uses the **same retriever, base snapshot and train stats**:
+
+```bash
+JAX_PLATFORMS=cpu .venv-ravla/bin/python scripts/rag/2_build_memory.py \
+  --retriever-path checkpoints/rag/retriever/gos_to_long \
+  --memory-path data/rag/gos_to_long/evaluation \
+  --dataset-ids ravla/libero_10 \
+  --dataset-paths "$RAVLA_DATASETS/libero_10" \
+  --partition evaluation --device cuda
+```
+
+The manifest/norm paths default to the copies in the retriever directory. Optional
+`--manifest-path`/`--norm-stats-path` must match those exact artifacts. No stats
+are fitted in this script. Override `--pretrained-model-path` for a relocated
+conversion of the identical base weights. CPU is supported with `--device cpu`.
+`--num-workers 0` is the default; spawned workers can be enabled explicitly.
+
+Each task gets a separate safe-tensor shard, and only one task's features are
+accumulated in host RAM at a time. Native pre-LLM prefix values and masks are
+retained, with masked positions zeroed. Each row stores a normalized retrieval key,
+prefix embeddings, token mask, normalized action chunk `[10,32]`, action padding
+mask and source IDs. Shard metadata records the raw dataset root, task instruction,
+schema, selected episode lengths and source metadata hashes. `memory.json` is
+written last as the completion marker; partial/nonempty outputs are not resumed
+or overwritten.
+
+```text
+memory/
+  memory.json                   # Version, identities, preprocessing, task index and hashes
+  support.json                  # Exact selected demos, partition, seed and stride
+  split.json                    # Full train/evaluation split
+  norm_stats.json               # Unmodified train-only stats
+  task_00000.safetensors         # keys, prefix_embeddings, token_mask, actions, action_mask
+  task_00001.safetensors
+  ...
+```
+
+For the standard pi0.5 prefix, each cached row is about 4 MB before filesystem
+overhead. Full memories can occupy many GB. Check available disk space before a
+full build. For a quick resource/integration run, use a fresh output path with
+`--num-trajs-per-task 2 --frame-stride 1000` for train, and one demo/task for
+evaluation. These sparse smoke artifacts are not the default experiment recipe.
+
+### Load and retrieve
+
+```python
+from openpi.rag.data import EpisodeRef
+from openpi.rag.memory import DemonstrationMemory
+
+# expected_identity describes the current retriever/base/model/preprocessing/norm
+# artifacts. Always supply it when attaching memory to a policy runtime.
+memory = DemonstrationMemory.load(
+    "data/rag/gos_to_long/train",
+    expected_identity=expected_identity,
+    expected_partition="train",
+)
+context = memory.retrieve(
+    query_keys,                         # [B, key_dim], typically 512
+    tasks=[("ravla/libero_goal", 0)],    # One dataset-local task identity per query
+    k=1,
+    exclude_episodes=[EpisodeRef("ravla/libero_goal", episode_id=12, task_id=0)],
+)
+```
+
+Queries are cosine-normalized and search only their requested task. Train lookup
+requires one explicit query episode per observation and excludes **all frames**
+from that episode. Missing tasks or too few remaining candidates raise an error;
+there is no fallback to another task/episode. Evaluation lookup can omit episode
+exclusion. Equal-score results follow saved row order deterministically.
+
+`context` is a `DemoContextBatch`: prefixes `[B,K,T,D]`, token masks `[B,K,T]`,
+actions/action masks `[B,K,10,32]`, keys, scores and raw observation references.
+Different task prefix lengths are right-padded and masked. It follows the query
+device and supports `.to(device)`. Loading keeps only retrieval keys in host RAM;
+retrieval reads just the selected prefix/action rows from the task shards.
+Artifact/shard hashes are checked on load by default.
+
+Cached prefix features belong to the **fixed retrieval snapshot**. If policy
+vision/text embedding weights are fine-tuned, re-encode the selected raw frames
+through that policy using `context.references` (dataset root, task/episode/frame
+IDs and prompt). The source dataset must remain available and its recorded
+metadata must match. Do not feed stale snapshot embeddings into changing policy
+vision/text embeddings. Learned demo action/role/temporal embeddings are introduced
+in the next model unit, rather than stored in these shards.
+
+### Tests
+
+```bash
+JAX_PLATFORMS=cpu .venv-ravla/bin/python -m pytest src/openpi/rag -q -ra
+```
+
+The fixture checks cover seeded support selection, real LeRobot action chunks,
+train-only stats reuse for held-out memory, feature/mask round trips, cosine top-K,
+task/episode exclusion, padding, serialization and incompatible/corrupt artifacts.
+To enable the real CLI smoke test as well, set `OPENPI_RAG_RETRIEVER_CHECKPOINT`
+to a completed retriever directory and `OPENPI_RAG_LIBERO_DATASETS_ROOT` to the
+four-suite root, then run
+`pytest src/openpi/rag/memory_building_test.py::test_script2_with_real_checkpoint_and_libero`.
+It builds sparse train/evaluation memories and exercises retrieval; it does not
+measure task success or retrieval quality.
+
+Local validation: the regression suite passed **83 tests** (3 manual tests skipped
+in that run). The additional real CLI smoke passed on CPU with `pi05_base`, the
+four local suites and the completed **2-step smoke retriever**. It produced 60
+train entries across 30 tasks and 10 evaluation entries across 10 tasks at stride
+1000. Copies and an audit report are available at
+`data/rag/gos_to_long_memory_smoke/{train,evaluation,validation.json}`. Hashes,
+task/episode filtering and cached-key recomputation passed; audited keys matched
+exactly. Build the experiment memories separately with the completed full
+retriever and the desired support recipe.
 
 ```python
 from openpi.rag.retriever import ActionAwareRetriever

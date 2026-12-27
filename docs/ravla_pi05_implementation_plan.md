@@ -1,7 +1,8 @@
 # Kế hoạch triển khai RA-VLA trên π₀.₅ / LIBERO
 
-Trạng thái: bước 1 đã commit ở `cb95f5c`; bước 2 đã triển khai, đang chờ review,
-chưa commit. Xem [hướng dẫn sử dụng](../scripts/rag/README.md).
+Trạng thái: bước 1 đã commit ở `cb95f5c`, bước 2 ở `a65895e`;
+bước 3 đã triển khai, đang chờ review, chưa stage/commit.
+Xem [hướng dẫn sử dụng](../scripts/rag/README.md).
 
 Kiểm tra ngày 2026-12-27 trong `.venv-ravla`, trên H100 80 GB / 8 CPU / 64 GB RAM:
 **56 tests pass**, gồm parity chính xác với `pi05_base` thật và smoke test CLI train
@@ -10,8 +11,8 @@ cũng pass. Retriever cập nhật weights; snapshot frozen, không có gradient
 Save/load và hashes của artifacts đã kiểm tra. Ruff check/format, dependency check
 và lockfile check pass; đủ 5 Transformers patches được giữ nguyên. Chỉ thêm
 `dtaidistance` trong dependency group `rag`, không đổi version các package cũ.
-Đây là kiểm chứng pipeline trên LeRobot fixture, chưa train dài hoặc đo LIBERO
-task success; các bước 3 trở đi chưa triển khai.
+Đây là kiểm chứng pipeline trên LeRobot fixture tại thời điểm hoàn tất bước 2;
+chưa đo LIBERO task success.
 
 Đã bổ sung chuẩn bị dữ liệu thật cho script 1: `scripts/rag/0_prepare_libero.py`,
 adapter hai schema OpenPI/RA-VLA và numeric-only train normalization. Fold tại
@@ -20,7 +21,7 @@ adapter hai schema OpenPI/RA-VLA và numeric-only train normalization. Fold tạ
 RA-VLA action gripper được đổi `[0,1]` → `1-2*x` trước normalization để khớp
 OpenPI/LIBERO inference; DTW vẫn dùng raw trajectories. Ảnh giữ hướng lưu sẵn.
 Artifacts gồm split, norm stats và preparation report với source metadata hashes;
-không chỉnh sửa hoặc nhân bản source dataset. Thay đổi đang chờ review, chưa commit.
+không chỉnh sửa hoặc nhân bản source dataset; phần này nằm trong commit bước 2.
 
 Kiểm chứng phần chuẩn bị: **59 tests pass**, 2 manual tests với checkpoint không
 bật trong lượt regression này. Audit độc lập đọc toàn bộ 1.693 parquet episodes:
@@ -31,6 +32,32 @@ loss hữu hạn, retriever weights thay đổi, base frozen/không gradients; G
 allocation khoảng 2.21 GiB với batch 4. Artifacts tại
 `checkpoints/rag/retriever/gos_to_long_smoke`. Chưa chạy recipe 750 steps/batch 400
 hay đánh giá task success. Ruff check/format và git diff check pass.
+
+Bước 3 bổ sung `scripts/rag/2_build_memory.py`, `rag/memory.py` và
+`rag/memory_building.py`: chọn support manifest theo seed/stride, build từng task
+shard, lưu pre-LLM prefix/masks, normalized action chunks/masks và raw references.
+Mặc định 3 demos/task, stride 4 như script gốc; train support cần ít nhất 2 demos/task
+để luôn có demo khác episode cho các query thuộc support set. Lookup cosine chỉ
+trong cùng `(dataset_id, task_id)`; train lookup bắt buộc truyền query episode và
+loại toàn bộ frames thuộc episode đó. Load giữ keys trên CPU và chỉ đọc prefix/
+actions được chọn. Có validation model/base/retriever/preprocessing/norm/split
+identities, hashes, source IDs, shapes và terminal action padding.
+
+Regression cho bước 3: **83 tests pass**, 3 manual tests không bật trong lượt này;
+Ruff check/format và git diff check pass. Các tests mới bao gồm build/load round
+trip, features đối chiếu encoder, cosine top-K có đáp án biết trước, task/episode
+exclusion, khác prefix lengths, support selection và reuse train stats cho held-out
+memory. Script-2 integration kiểm tra artifact lỗi dừng trước khi load snapshot.
+
+Smoke test CLI bổ sung với `pi05_base` và LIBERO thật **pass trên CPU** (290 giây):
+30 train tasks / 60 entries và 10 held-out tasks / 10 entries, stride 1000.
+Dùng checkpoint retriever **2-step smoke** đã hoàn tất; retriever chính 750-step
+vẫn đang train, chưa dùng để build full memory. Artifacts kiểm chứng nằm tại
+`data/rag/gos_to_long_memory_smoke/{train,evaluation}` và `validation.json`.
+Audit xác nhận hashes, task filtering, train episode exclusion, BF16 prefixes,
+action masks và keys tính lại từ cached prefixes khớp chính xác cho task được
+kiểm tra (`max_abs_error=0`). Chưa build recipe đầy đủ 3 demos/task, stride 4
+hoặc đánh giá retrieval quality/task success.
 
 ## Phạm vi và giả định cho bản đầu
 
@@ -68,6 +95,7 @@ Giữ bốn entry point tương ứng trong OpenPI:
 
 ```text
 scripts/rag/
+  0_prepare_libero.py
   1_train_retriever.py
   2_build_memory.py
   3_train_ravla.py
@@ -82,6 +110,7 @@ src/openpi/rag/
   retriever.py           # DTW-aligned contrastive retriever
   retriever_training.py  # training workflow dùng bởi script 1
   memory.py              # memory format, task-scoped lookup, validation
+  memory_building.py     # support selection/extraction workflow dùng bởi script 2
   ravla.py               # π₀.₅ prefix-conditioned model và objective
   training.py            # training/checkpoint helpers dùng bởi script 3
   policy.py              # policy loading, retrieval và inference
