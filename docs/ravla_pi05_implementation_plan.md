@@ -1,0 +1,204 @@
+# Kế hoạch triển khai RA-VLA trên π₀.₅ / LIBERO
+
+Trạng thái bước 1: đã triển khai, đang chờ review; chưa commit. Xem
+[hướng dẫn sử dụng](../scripts/rag/README.md). Kiểm tra ngày 2026-12-27 trong
+`.venv-ravla`, trên allocation CPU 8 cores / 64 GB RAM: **21 tests pass**, bao gồm
+parity với checkpoint `pi05_base` đã convert sang PyTorch và checkpoint loader
+round-trip. Embeddings khớp chính xác với prefix gốc (`rtol=0`, `atol=0`), masks
+khớp; Ruff check/format và dependency check đều pass. Các Transformers patches
+trong env đã được đối chiếu với đủ 5 source files. Chưa đánh giá task success
+hoặc train retriever/policy trong bước này.
+
+## Phạm vi và giả định cho bản đầu
+
+- Framework: PyTorch, dùng implementation π₀.₅ hiện có trong OpenPI.
+- Conditioning: ghép demonstration embeddings vào prefix; giữ action expert và attention gốc, chưa thêm cross-attention riêng.
+- Prefix: `[demo image tokens | demo text tokens | demo action tokens | current image tokens | current text tokens]`.
+- Image/text embeddings dùng SigLIP và embedding table của PaliGemma. Demo action đã normalize, pad lên 32 chiều, được chiếu sang 2048 chiều; thêm temporal và segment/role embeddings học được.
+- Freeze policy backbone là **lựa chọn đề xuất theo RA-VLA, chưa chốt**, không phải mặc định của `pi05_libero`. Phần triển khai cache chi tiết bên dưới đang mô tả profile freeze toàn bộ SigLIP/PaliGemma, train action expert, action/time projections và các embeddings/projections mới. Retriever được train riêng rồi freeze trong giai đoạn train policy.
+- Khởi đầu với K=1, action horizon=10, 7 chiều action LIBERO hợp lệ. Giữ lựa chọn state conditioning của baseline; không thêm một đường state mới trong thí nghiệm đầu.
+- Prefix dùng attention hai chiều giữa các token hợp lệ; noisy action suffix đọc prefix và suffix, prefix không đọc suffix. Đây là input-level adaptation của RA-VLA, khác pairwise grounding theo layer trong GR00T.
+- Memory bản đầu cache image/text embeddings **trước LLM**, masks và normalized actions. Không dùng lại Eagle features hoặc retriever weights của GR00T.
+- Khi action encoder còn học, gradient phải đi xuyên frozen PaliGemma về encoder; không đặt `no_grad()` hoặc detach trên toàn prefix. Chỉ feature extraction từ ảnh/chữ gốc được cache/detach.
+- Đánh giá đầu tiên trên một split leave-one-suite-out. Base checkpoint, preprocessing và norm stats phải được ghi rõ; không dùng released `pi05_libero` đã fine-tune trên task đánh giá để đưa ra kết luận held-out. Cần kiểm tra riêng provenance dữ liệu pretraining của base checkpoint.
+
+### Phân biệt mặc định fine-tune và snapshot dùng cho retrieval
+
+Đã đối chiếu config/trainer của hai repo:
+
+- OpenPI `pi05_libero`: không override `TrainConfig.freeze_filter`, mặc định là `nnx.Nothing`; JAX trainer cập nhật tất cả parameters. PyTorch trainer cũng không freeze backbone và đưa `model.parameters()` vào AdamW. SigLIP, PaliGemma và action expert đều được train.
+- GR00T-N1.5: `from_pretrained()` mặc định `tune_visual=False`, `tune_llm=False`, `tune_projector=True`, `tune_diffusion_model=True`; RA-VLA dùng đường load này. Backbone frozen và action head được train.
+- `train=False`/`eval()` điều khiển hành vi forward, không tự freeze weights. Freeze cần loại parameters khỏi cập nhật; trong PyTorch dùng `requires_grad_(False)` và optimizer phù hợp.
+- Bước data/encoding đầu tiên chỉ cần cung cấp snapshot cố định cho train retriever/build retrieval keys; không được suy ra rằng policy ở script 3 bắt buộc phải freeze cùng snapshot đó.
+- Nếu chọn full fine-tune policy như baseline π₀.₅, retrieval nên dùng encoder snapshot riêng cố định. Policy phải encode lại ảnh/text của demos được retrieve bằng weights hiện tại; memory cần giữ raw observations hoặc references tới chúng. Không reuse pre-LLM embeddings của snapshot cho policy vision/text encoder đang thay đổi. Cần điều chỉnh commits 3/6 cho profile này trước khi triển khai.
+
+## Giữ cách chia script của RA-VLA gốc
+
+Nguồn tham khảo:
+
+- `../Isaac-GR00T-RA-VLA/gr00t/rag/{data,retriever,utils,ravla,policy}.py`
+- `../Isaac-GR00T-RA-VLA/scripts/rag/{1_train_retriever,2_build_memory,3_train_ravla,4_serve_ravla}.py`
+- README của bản code tác giả: `../Isaac-GR00T-RA-VLA/ra-vla-official-assets/ravla_code/ravla_code_no_model/README.md`.
+- Paper: https://arxiv.org/html/2608.25585v2, đặc biệt Sections 4.1–4.3.
+
+Giữ bốn entry point tương ứng trong OpenPI:
+
+```text
+scripts/rag/
+  1_train_retriever.py
+  2_build_memory.py
+  3_train_ravla.py
+  4_serve_ravla.py
+  5_eval_libero.py        # wrapper evaluation thêm cho OpenPI
+  README.md
+
+src/openpi/rag/
+  data.py                # samples, split manifests, metadata, context batches
+  encoding.py            # frozen image/text embedding extraction
+  retriever.py           # DTW-aligned contrastive retriever
+  memory.py              # memory format, task-scoped lookup, validation
+  ravla.py               # π₀.₅ prefix-conditioned model và objective
+  training.py            # training/checkpoint helpers dùng bởi script 3
+  policy.py              # policy loading, retrieval và inference
+```
+
+Chỉ tạo module khi commit tương ứng thực sự dùng nó. Script là CLI mỏng; logic kiểm thử được nằm trong package. Mỗi commit kèm tests và cập nhật hướng dẫn liên quan, không gom tất cả tests/docs vào cuối.
+
+## Kiểm tra trước khi triển khai
+
+Xác nhận checkpoint conversion, transformers patches và một lần inference π₀.₅ PyTorch baseline. Lưu checkpoint ID, config, precision, norm stats và preprocessing dùng cho đối chiếu. Đây là kiểm tra nền tảng; chỉ tạo commit sửa baseline nếu phát hiện lỗi thực tế.
+
+## Commit 1 — Data và encoding dùng chung
+
+**Commit:** `feat(rag): add LIBERO data contracts and frozen pi05 encoding`
+
+- Thêm wrapper LeRobot trả observation/action cùng `task_id`, `episode_id`, `frame_id`; không để metadata mất qua `Observation.from_dict()`.
+- Định nghĩa split manifest và API context batch chứa embeddings, masks, actions, valid-action mask và source IDs.
+- Dùng transforms/normalization OpenPI; fit norm stats trên dữ liệu train, lưu lại để dùng cho cả demo buffer và evaluation.
+- Tách API lấy image/text embeddings từ π₀.₅; dùng cùng scaling và image masks như `embed_prefix()` hiện tại. Không gắn trainable role embeddings vào feature cache này.
+- Cache extraction dùng eval preprocessing xác định; raw observation dùng cho train có thể được augment riêng.
+
+**Đầu ra:** samples có nguồn gốc rõ ràng và encoder có thể dùng độc lập bởi retriever/memory.
+
+**Kiểm chứng:** wrapper giữ đúng alignment observation/action và IDs; split không lẫn task/episode; normalization round-trip trên 7 chiều; masks bỏ camera/token padding; embeddings khớp đường baseline trong điều kiện xác định.
+
+## Commit 2 — Script 1: train retriever
+
+**Commit:** `feat(rag): implement action-aware retriever training`
+
+- Tham khảo `AlignedFramesBatchSampler`, `get_aligned_frame_ids` và `RetrieverWrapperWithHead` của RA-VLA.
+- Tạo positive pairs bằng DTW trên action trajectories của hai episode khác nhau cùng task; không cần future actions lúc inference.
+- Retriever: projection 2048→512, hai transformer encoder layers, masked mean pooling, L2 normalization và contrastive loss.
+- Thêm `scripts/rag/1_train_retriever.py`; train retriever riêng, giữ base π₀.₅ frozen.
+- Lưu retriever weights/config, base checkpoint identity, preprocessing/norm identity, split manifest và training metrics.
+
+**Đầu ra:** retriever checkpoint có thể load lại để embed query và demo.
+
+**Kiểm chứng:** DTW alignment trên trajectories có đáp án biết trước; positive indices và self-mask đúng; padding không ảnh hưởng pooling; retriever weights thay đổi sau update trong khi base weights không đổi/không có gradient; save/load cho cùng embeddings ở eval.
+
+## Commit 3 — Script 2: build memory và retrieval
+
+**Commit:** `feat(rag): build versioned demonstration memory`
+
+- Thêm `scripts/rag/2_build_memory.py` và API memory save/load/top-K.
+- Giữ task-scoped retrieval như `memory[task]` của RA-VLA gốc.
+- Cho phép chọn explicit demo episode IDs; mặc định recipe ban đầu là 3 demo/task, frame stride 4. Ghi các IDs đã chọn vào manifest.
+- Mỗi entry lưu retrieval key, pre-LLM image/text embeddings, token masks, normalized action chunk `[10,32]`, valid-action mask và source IDs.
+- Lưu schema version, checkpoint/retriever/preprocessing/norm identities và horizon. Từ chối artifact không tương thích.
+- Khi train policy, loại entries cùng episode với query; nếu không còn candidate, báo lỗi rõ để sửa sampling/buffer. Memory test được xây riêng từ demos hỗ trợ của held-out tasks, không fit lại norm stats.
+
+**Đầu ra:** memory artifact và API retrieval dùng được độc lập, chưa cần model RA.
+
+**Kiểm chứng:** save/load round-trip; cosine top-K trên keys biết trước; không lấy nhầm task hoặc episode bị loại; normalized action/masks đúng; validation phát hiện mismatch horizon/feature provenance.
+
+## Commit 4 — Model π₀.₅ đọc demo prefix
+
+**Commit:** `feat(rag): condition pi05 on demonstration prefix embeddings`
+
+- Thêm model RA trong `rag/ravla.py`, nhận context batch trực tiếp; chưa bắt model phụ thuộc retriever hoặc memory.
+- Thêm demo action projection 32→2048, temporal embeddings và role/segment embeddings; ghép demo với current prefix.
+- Xây valid-token masks, prefix/suffix attention masks và position IDs nhất quán giữa full forward và cached inference. Không áp dụng giới hạn token của prompt để cắt mất toàn bộ demo prefix.
+- Dùng prefix mở rộng trong cả training forward và `sample_actions()`/`denoise_step()`. Cache prefix K/V một lần cho mỗi query, giữ cache nguyên vẹn trong các bước flow.
+- Có đường `context=None` tương đương model gốc; trong commit này dùng Gaussian initialization và flow-matching loss thông thường để cô lập thay đổi conditioning.
+- Chỉ cache image/text extraction; giữ autograd xuyên frozen LLM tới trainable demo embeddings.
+
+**Đầu ra:** model có thể train/infer với context tensor đã chuẩn bị sẵn.
+
+**Kiểm chứng:** no-context parity với cùng weights/noise ở eval; demo padding bị mask; action projection nhận gradient trong khi VLM không nhận gradient; full forward và cached action expert cho output khớp ở cùng `x_t,t`; K/V cache không tăng qua flow steps. Dùng model nhỏ cho checks tự động và một smoke check với checkpoint thật khi có GPU.
+
+## Commit 5 — Objective và initialization của RA-VLA
+
+**Commit:** `feat(rag): add retrieved-action flow initialization and adherence loss`
+
+- Mean retrieved action làm source `b`; giữ quy ước thời gian π₀.₅: `x_t=t*b+(1-t)*a`, target velocity `b-a`, sampler đi từ t=1 về t=0.
+- Relevant/irrelevant forwards dùng cùng current prefix, `x_t`, timestep, source prior và target; tráo toàn bộ demo context, giữ pairing demo observation/action.
+- Negative sampler tạo context khác, ưu tiên task khác trong batch; không âm thầm dùng chính sample khi batch size 1. Nếu batch không đủ negatives hợp lệ, báo cấu hình không hợp lệ hoặc dùng negative pool được chỉ định rõ.
+- Tính per-example MSE trên valid action/time positions; loss `L_rel + lambda*relu(margin + L_rel - L_irrel)`. Giữ gradient của cả hai nhánh như objective gốc.
+- Cung cấp các cờ độc lập cho prefix conditioning, retrieved initialization và adherence; log MSE/margin riêng. Giá trị margin cần kiểm chứng lại theo normalization/loss scale của π₀.₅.
+
+**Đầu ra:** model RA có objective và sampler hoàn chỉnh, có thể kiểm thử mà chưa chạy training pipeline dài.
+
+**Kiểm chứng:** endpoints của interpolation và dấu Euler; cùng source/timestep giữa hai nhánh; margin bằng zero khi thỏa điều kiện; invalid/padded dimensions không làm loãng loss; finite gradients; đổi negative context không đổi current input hoặc source prior.
+
+## Commit 6 — Script 3: train RA policy
+
+**Commit:** `feat(rag): add end-to-end RA pi05 training`
+
+- Thêm `scripts/rag/3_train_ravla.py`, nối data → frozen retriever → memory → RA model.
+- Reuse thành phần phù hợp từ OpenPI trainer; dùng model factory RA rõ ràng thay vì đường khởi tạo `PI0Pytorch` hard-code hiện tại.
+- Áp dụng freeze bằng PyTorch `requires_grad`; optimizer chỉ nhận trainable parameters. Không giả định JAX freeze filters sẽ tự áp dụng cho trainer này.
+- Chia sẻ preprocessing/current embeddings giữa relevant và irrelevant passes, tránh chạy random image augmentation khác nhau cho hai nhánh.
+- Lưu model/RA config, optimizer/step và trạng thái RNG/sampling cần thiết để resume, norm stats, split manifest, retriever/memory identities. Memory lớn có thể được tham chiếu bằng path/hash thay vì copy vào mỗi checkpoint.
+- Log total/MSE/margin loss, grad norms, trainable parameter counts và retrieval IDs cần cho debug. Chạy eager trước; compile là tối ưu sau khi đúng hành vi.
+
+**Đầu ra:** checkpoint RA tự mô tả, đủ để resume và để script 4 load đúng kiến trúc.
+
+**Kiểm chứng:** chạy một số optimizer steps với fixture nhỏ; frozen weights không đổi, new/action weights đổi; save/load giữ output xác định; resume không mất optimizer/global step và được kiểm tra trong setting xác định. Chạy GPU smoke train ngắn trước training thực.
+
+## Commit 7 — Script 4: serve RA policy
+
+**Commit:** `feat(rag): serve retrieval-augmented pi05 policies`
+
+- Thêm `scripts/rag/4_serve_ravla.py` và `rag/policy.py`, giữ ý nghĩa các flags `retriever-path`, `memory-path`, `checkpoint-path`, `k`, `denoising-steps` của script gốc.
+- Dùng WebSocket server/client sẵn có của OpenPI; không mang ZeroMQ protocol của GR00T sang.
+- Load đúng RA model/config, transforms/norms và artifact identities trước khi nhận request. Không chỉ nhận diện `model.safetensors` rồi khởi tạo vanilla model.
+- Mỗi request thực hiện normalize/encode → retrieve theo task → ghép prefix → sample từ retrieved actions → unnormalize/cắt 7 chiều. Lookup task lấy từ metadata/instruction rõ ràng, không dựa vào parsing template Eagle.
+- Giữ API `infer(observation)["actions"]` có shape `[10,7]`; debug retrieval/timing qua logs hoặc metadata tùy chọn.
+
+**Đầu ra:** LIBERO client hiện có gọi được model RA qua server.
+
+**Kiểm chứng:** local policy và WebSocket round-trip khớp ở chế độ xác định; normalization/output dimensions đúng; source task/IDs đúng; requests liên tiếp không làm lẫn prefix cache; mismatch artifacts được phát hiện khi load.
+
+## Commit 8 — Evaluation và ablations
+
+**Commit:** `feat(rag): add held-out LIBERO evaluation and ablations`
+
+- Thêm `scripts/rag/5_eval_libero.py` như wrapper cho evaluator LIBERO hiện có, tương ứng bước evaluation riêng sau script 4 của tác giả.
+- Ghi đầy đủ train suites, held-out suite, support demo IDs, seed, K, horizon, flow steps và replan steps; lưu success counts/rates, latency breakdown và videos.
+- Train/eval các variants từ cùng base initialization và cùng split/budget: vanilla; retrieved initialization only; prefix context với Gaussian initialization; prefix+retrieved initialization; bản đầy đủ có adherence.
+- Probe correct vs shuffled context trên cùng checkpoint; giữ source prior cố định khi cần đo riêng tác động của context conditioning. Probe này không thay thế success-rate evaluation.
+- Triển khai một fold trước, sau đó chạy các fold còn lại. Test demos được thêm vào memory mà không update retriever/policy weights.
+- README mô tả lệnh cho cả chuỗi 1→2→3→4→5 và nơi lưu artifacts.
+
+**Đầu ra:** kết quả có thể đối chiếu giữa variants và truy ngược dữ liệu/checkpoint.
+
+**Kiểm chứng:** launcher/manifest checks bằng fixtures; rollout ngắn trên task thực để xác nhận pipeline; chỉ sau đó chạy nhiều trials/seeds. Không diễn giải một smoke rollout như bằng chứng về hiệu quả method.
+
+## Dependency và tối ưu sau bản đầu
+
+```text
+1 → 2 → 3
+1 → 4 → 5
+3 + 5 → 6 → 7 → 8
+```
+
+Thứ tự commit vẫn là 1–8 để review tuần tự. Mỗi commit có unit checks cho logic mới và API/artifact dùng được, không để placeholder implementation chờ commit sau.
+
+Các thay đổi sau đây là các commit/thí nghiệm riêng, không gộp vào bản đầu:
+
+- Block-independent prefix masks để encode/cache từng demo riêng; đây là thay đổi attention semantics, cần train/evaluate lại.
+- Layer-wise retrieved KV selection hoặc cross-attention riêng để gần pairwise grounding của RA-VLA hơn.
+- K>1, horizon 16, retrieval toàn buffer thay cho task-scoped lookup.
+- `torch.compile`, projection caching, CPU/GPU memory staging và distributed training.
+
+Không đưa ra cam kết latency giống RA-VLA gốc: full prefix concatenation làm chiều dài LLM input tăng theo số demo. Cần đo hiệu quả và chi phí của bản đầu trước khi chọn tối ưu tiếp.
