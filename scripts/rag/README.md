@@ -1,9 +1,9 @@
-# RA-VLA on pi0.5: step 1
+# RA-VLA on pi0.5: data, encoding and retriever training
 
-This implementation starts with LIBERO data contracts and a fixed image/text
-encoder for retrieval. The numbered RA-VLA scripts will be added in subsequent
-units: `1_train_retriever.py`, `2_build_memory.py`, `3_train_ravla.py`, and
-`4_serve_ravla.py`. See the [implementation plan](../../docs/ravla_pi05_implementation_plan.md).
+Implemented units: LIBERO data preparation/contracts, a fixed image/text snapshot,
+`0_prepare_libero.py`, and `1_train_retriever.py`. Subsequent units will add `2_build_memory.py`,
+`3_train_ravla.py`, and `4_serve_ravla.py`, following the original RA-VLA workflow.
+See the [implementation plan](../../docs/ravla_pi05_implementation_plan.md).
 
 ## Environment
 
@@ -13,15 +13,94 @@ shared cache:
 
 ```bash
 UV_PROJECT_ENVIRONMENT=.venv-ravla GIT_LFS_SKIP_SMUDGE=1 \
-  uv sync --locked --link-mode copy --python 3.11
+  uv sync --locked --group rag --link-mode copy --python 3.11
 cp -r src/openpi/models_pytorch/transformers_replace/* \
   .venv-ravla/lib/python3.11/site-packages/transformers/
 ```
 
 Reapply patches after reinstalling Transformers. Run the real-weight checks in
 a Slurm allocation with sufficient host RAM; CUDA is optional for prefix parity.
+The `rag` dependency group adds `dtaidistance` for action-DTW alignment without
+changing the existing PyTorch, Transformers, LeRobot or JAX versions.
 
 ## Select episodes explicitly
+
+### Prepare the existing four-suite RA-VLA dataset
+
+`0_prepare_libero.py` prepares a leave-one-suite-out split without copying or
+rewriting the source datasets. The default holds out `libero_10` (Long) and trains
+on Spatial + Object + Goal. All episodes of each selected task are retained;
+held-out episodes are support candidates for later memory construction, not
+retriever/policy training data. This does not select the eventual support demos.
+
+```bash
+RAVLA_DATASETS=/mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA/ra-vla-official-assets/ravla_code/ravla_code_no_model/datasets
+JAX_PLATFORMS=cpu .venv-ravla/bin/python scripts/rag/0_prepare_libero.py \
+  --datasets-root "$RAVLA_DATASETS" \
+  --output-path assets/rag/gos_to_long
+```
+
+Run in a Slurm allocation with sufficient host RAM; no GPU is required. The
+script uses the existing pinned dependencies and local data, checks payloads
+against Git LFS pointers/missing files, rejects overlapping task descriptions,
+fits shared train-only stats, and decodes/normalizes first/last samples of every
+suite. It refuses a nonempty output directory. Select another fold with
+`--heldout-suite libero_spatial` (or another of the four suite names), using a
+fresh output path.
+
+The loader recognizes both OpenPI columns (`image`, `wrist_image`, `state`,
+`actions`) and RA-VLA columns (`observation.images.image`,
+`observation.images.wrist_image`, `observation.state`, `action`). State ordering
+is XYZ + axis-angle + two gripper positions. For RA-VLA data, action gripper
+values are converted from `[0, 1]` using **`1 - 2*x`** before normalization,
+matching the native LIBERO simulator/OpenPI action convention. The six delta
+dimensions are unchanged. DTW continues to use the source raw trajectories,
+including their original gripper convention. Stored images are not rotated;
+both projects' evaluation adapters rotate raw simulator images 180 degrees.
+Video decoding uses PyAV in the pinned environment.
+
+Normalization reads numeric columns only, applies the ordinary repack/data
+transforms, and batches RunningStats updates; it never decodes videos or counts
+overlapping future action targets. A few separate sample checks exercise actual
+video decoding, normalization, tokenization and terminal action masks.
+
+The prepared local fold is:
+
+| Partition | Suites | Tasks | Episodes | Frames |
+| --- | --- | ---: | ---: | ---: |
+| Train | Spatial + Object + Goal | 30 | 1,314 | 171,996 |
+| Evaluation/support candidates | Long (`libero_10`) | 10 | 379 | 101,469 |
+
+```text
+assets/rag/gos_to_long/
+  split.json          # Explicit dataset/task/episode identities
+  norm_stats.json     # Shared train-only state/action mean, std, q01, q99
+  preparation.json    # Source paths/schemas/metadata hashes, counts, sample checks
+```
+
+Generated files under `assets/` are local, git-ignored artifacts. An additional
+`validation.json` in this prepared fold records an independent full-parquet check
+of episode/frame/task identities, timestamps, artifact hashes and statistics.
+That extra audit is not an output of `0_prepare_libero.py`.
+
+To train the retriever on this fold after reviewing the preparation:
+
+```bash
+JAX_PLATFORMS=cpu .venv-ravla/bin/python scripts/rag/1_train_retriever.py \
+  --manifest-path assets/rag/gos_to_long/split.json \
+  --norm-stats-path assets/rag/gos_to_long \
+  --dataset-ids ravla/libero_spatial ravla/libero_object ravla/libero_goal \
+  --dataset-paths "$RAVLA_DATASETS/libero_spatial" "$RAVLA_DATASETS/libero_object" "$RAVLA_DATASETS/libero_goal" \
+  --pretrained-model-path checkpoints/pi05_base_pytorch \
+  --retriever-path checkpoints/rag/retriever/gos_to_long \
+  --device cuda
+```
+
+The command uses the 750-step defaults. For a small integration check, add
+`--num-trajs 1 --num-frames 2 --num-iterations 2` and use a fresh smoke output path.
+The default 400-observation batch has not been validated for GPU memory usage.
+
+### Custom episode selections
 
 `SplitManifest` records `(dataset_id, episode_id, task_id)` for each selected
 episode. IDs come from the dataset's `meta/episodes.jsonl` and `meta/tasks.jsonl`;
@@ -34,8 +113,11 @@ from openpi.rag.data import EpisodeRef, SplitManifest
 
 # Illustrative IDs: replace these using your dataset metadata.
 manifest = SplitManifest(
-    train=(EpisodeRef("my/libero", episode_id=0, task_id=0),),
-    evaluation=(EpisodeRef("my/libero", episode_id=1, task_id=1),),
+    train=(
+        EpisodeRef("my/libero", episode_id=0, task_id=0),
+        EpisodeRef("my/libero", episode_id=1, task_id=0),
+    ),
+    evaluation=(EpisodeRef("my/libero", episode_id=2, task_id=1),),
 )
 manifest.save("data/libero/rag/split.json")
 ```
@@ -144,6 +226,82 @@ RAM. Convert a JAX/Orbax checkpoint first using
 as described in the root README. LeRobot-format checkpoints from other projects
 are not interchangeable with OpenPI conversions.
 
+## Script 1: train the action-aware retriever
+
+Each selected train task needs at least two different demonstrations. The sampler
+chooses `num_trajs` distinct tasks per batch and two demonstrations of each task,
+aligns their **raw action trajectories** with multidimensional DTW, and samples
+`num_frames` aligned pairs. Anchor frame IDs are unique and ordered, matching the
+original RA-VLA sampling rule. All tasks are sampled uniformly across the supplied
+train datasets, using a seeded sampler.
+
+The batch layout is `[all anchors, all matching positives]`; its size is
+`2 * num_trajs * num_frames`. Other observations in the batch are contrastive
+negatives, with self-comparisons excluded. No evaluation episodes enter sampling.
+`LiberoDataset.episode_actions()` reads only action columns from LeRobot, avoiding
+image decoding for DTW.
+
+The retriever follows the original structure: linear projection 2048→512, a
+two-layer BERT encoder (8 heads, intermediate size 1024), masked mean pooling and
+L2 normalization. It uses BERT's encoder directly, without additional vocabulary,
+CLS or positional embedding layers. Columns masked for every observation are
+removed before attention. Prefix extraction is frozen BF16 under the standard
+pi0.5 config; retriever weights and similarity logits are FP32. This stage freezes
+the independent retrieval snapshot, not a future policy training configuration.
+
+A small run, inside a Slurm allocation after preparing the manifest and train-only
+normalization above:
+
+```bash
+JAX_PLATFORMS=cpu .venv-ravla/bin/python scripts/rag/1_train_retriever.py \
+  --manifest-path data/libero/rag/split.json \
+  --norm-stats-path assets/rag/my_train_split \
+  --dataset-ids my/libero \
+  --dataset-paths /path/to/lerobot/dataset \
+  --pretrained-model-path checkpoints/pi05_base_pytorch \
+  --retriever-path checkpoints/rag/retriever/smoke \
+  --num-trajs 1 --num-frames 2 --num-iterations 2 \
+  --num-workers 0 --device cpu
+```
+
+For multiple datasets, pass their IDs and roots in corresponding order to
+`--dataset-ids` and `--dataset-paths`. They must cover exactly the train dataset
+IDs in the manifest. With sufficiently many tasks/demonstrations and an allocated
+GPU, the original-style defaults are `--num-trajs 10 --num-frames 20
+--num-iterations 750 --device cuda`. Batch size is 400 observations for that
+configuration; use smaller counts when testing resources. Each selected episode
+must contain at least `num_frames` frames.
+
+The pretrained path supplies **pi05_base weights**; `--config-name pi05_libero`
+only chooses the architecture/data configuration. `--device auto` selects CUDA
+when available. `--num-workers` uses spawned CPU workers and bounded prefetching.
+The script refuses nonempty output directories; it does not resume training.
+
+Output files:
+
+```text
+retriever/
+  config.json             # Architecture and checkpoint schema
+  model.safetensors       # Retriever weights, not another VLA checkpoint
+  metadata.json           # Base weights hash, preprocessing/config, artifact hashes and versions
+  training_config.json    # CLI configuration
+  norm_stats.json         # Train-only normalization, copied for memory construction
+  split.json              # Exact train/evaluation episode selection
+  metrics.jsonl           # Per-step loss, gradient norm, learning rate and batch size
+  completed.json          # Completed steps, weight update, frozen checks and device/memory
+```
+
+The script preserves the base checkpoint's SHA-256 identity. Norm stats and split
+hashes refer to the artifacts actually saved in the output directory. These
+files are the inputs to the next `2_build_memory.py` unit.
+
+```python
+from openpi.rag.retriever import ActionAwareRetriever
+
+retriever = ActionAwareRetriever.from_pretrained("checkpoints/rag/retriever/smoke", device="cuda")
+keys = retriever(prefix)  # prefix and retriever must be on the same device
+```
+
 ## Checks
 
 CPU tests use small models and an actual locally created LeRobot dataset; they
@@ -171,7 +329,29 @@ It uses CUDA when available and otherwise runs on CPU. It compares masks and
 embeddings exactly with the existing `PI0Pytorch.embed_prefix()` implementation;
 it does not evaluate task success or train a retriever.
 
+To include the script-1 smoke test with real base weights, run the full RAG suite:
+
+```bash
+OPENPI_PI05_TORCH_CHECKPOINT="$PWD/checkpoints/pi05_base_pytorch" JAX_PLATFORMS=cpu \
+  .venv-ravla/bin/python -m pytest src/openpi/rag -q
+```
+
+This adds a two-update invocation of the actual CLI on a small LeRobot fixture,
+using default retriever dimensions. It verifies retriever weight updates,
+frozen base weights, saved artifacts and loading the trained retriever. It uses
+CUDA when allocated, otherwise CPU; it does not measure LIBERO task success.
+DTW/training unit tests are skipped when the optional `rag` group is absent.
+
 Verified on 2026-12-27 with Python 3.11.15, PyTorch 2.7.1, patched Transformers
-4.53.2 and the converted `pi05_base` checkpoint: all 21 tests passed on CPU
-(8 cores / 64 GB RAM), including exact real-weight prefix parity and a loader
-round-trip. Ruff check/format and `uv pip check` also passed.
+4.53.2, dtaidistance 2.5.1 and the converted `pi05_base` checkpoint:
+
+- Full suite: **56 tests passed** on H100 80 GB / 8 CPU / 64 GB RAM, including
+  exact real-weight prefix parity and the two-update GPU CLI smoke test.
+- An additional CLI smoke run with the default **2 spawned DataLoader workers**
+  passed. The retriever's projection changed; the base snapshot stayed frozen
+  without gradients; checkpoint loading and artifact hashes were validated.
+- Ruff check/format, `uv pip check` and `uv lock --check` passed. Existing package
+  versions and all five Transformers patches were preserved.
+
+These are implementation checks on synthetic LeRobot demonstrations with real
+encoder weights, not a full retriever training run or a LIBERO success benchmark.

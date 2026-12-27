@@ -1,13 +1,36 @@
 # Kế hoạch triển khai RA-VLA trên π₀.₅ / LIBERO
 
-Trạng thái bước 1: đã triển khai, đang chờ review; chưa commit. Xem
-[hướng dẫn sử dụng](../scripts/rag/README.md). Kiểm tra ngày 2026-12-27 trong
-`.venv-ravla`, trên allocation CPU 8 cores / 64 GB RAM: **21 tests pass**, bao gồm
-parity với checkpoint `pi05_base` đã convert sang PyTorch và checkpoint loader
-round-trip. Embeddings khớp chính xác với prefix gốc (`rtol=0`, `atol=0`), masks
-khớp; Ruff check/format và dependency check đều pass. Các Transformers patches
-trong env đã được đối chiếu với đủ 5 source files. Chưa đánh giá task success
-hoặc train retriever/policy trong bước này.
+Trạng thái: bước 1 đã commit ở `cb95f5c`; bước 2 đã triển khai, đang chờ review,
+chưa commit. Xem [hướng dẫn sử dụng](../scripts/rag/README.md).
+
+Kiểm tra ngày 2026-12-27 trong `.venv-ravla`, trên H100 80 GB / 8 CPU / 64 GB RAM:
+**56 tests pass**, gồm parity chính xác với `pi05_base` thật và smoke test CLI train
+retriever 2 optimizer steps trên GPU. Smoke test bổ sung với 2 DataLoader workers
+cũng pass. Retriever cập nhật weights; snapshot frozen, không có gradient.
+Save/load và hashes của artifacts đã kiểm tra. Ruff check/format, dependency check
+và lockfile check pass; đủ 5 Transformers patches được giữ nguyên. Chỉ thêm
+`dtaidistance` trong dependency group `rag`, không đổi version các package cũ.
+Đây là kiểm chứng pipeline trên LeRobot fixture, chưa train dài hoặc đo LIBERO
+task success; các bước 3 trở đi chưa triển khai.
+
+Đã bổ sung chuẩn bị dữ liệu thật cho script 1: `scripts/rag/0_prepare_libero.py`,
+adapter hai schema OpenPI/RA-VLA và numeric-only train normalization. Fold tại
+`assets/rag/gos_to_long` dùng Spatial + Object + Goal (30 tasks, 1.314 episodes,
+171.996 frames) cho train; Long (10 tasks, 379 episodes, 101.469 frames) held-out.
+RA-VLA action gripper được đổi `[0,1]` → `1-2*x` trước normalization để khớp
+OpenPI/LIBERO inference; DTW vẫn dùng raw trajectories. Ảnh giữ hướng lưu sẵn.
+Artifacts gồm split, norm stats và preparation report với source metadata hashes;
+không chỉnh sửa hoặc nhân bản source dataset. Thay đổi đang chờ review, chưa commit.
+
+Kiểm chứng phần chuẩn bị: **59 tests pass**, 2 manual tests với checkpoint không
+bật trong lượt regression này. Audit độc lập đọc toàn bộ 1.693 parquet episodes:
+IDs/lengths/timestamps và hashes khớp; mean/std sai khác dưới `2e-13`, quantiles
+xấp xỉ của RunningStats sai khác tối đa khoảng `0.0016` so với NumPy exact quantiles.
+Smoke CLI với data thật, `pi05_base`, 2 spawned workers và H100: 2 updates pass,
+loss hữu hạn, retriever weights thay đổi, base frozen/không gradients; GPU peak
+allocation khoảng 2.21 GiB với batch 4. Artifacts tại
+`checkpoints/rag/retriever/gos_to_long_smoke`. Chưa chạy recipe 750 steps/batch 400
+hay đánh giá task success. Ruff check/format và git diff check pass.
 
 ## Phạm vi và giả định cho bản đầu
 
@@ -55,7 +78,9 @@ scripts/rag/
 src/openpi/rag/
   data.py                # samples, split manifests, metadata, context batches
   encoding.py            # frozen image/text embedding extraction
+  alignment.py           # raw action DTW và sampler [anchors, positives]
   retriever.py           # DTW-aligned contrastive retriever
+  retriever_training.py  # training workflow dùng bởi script 1
   memory.py              # memory format, task-scoped lookup, validation
   ravla.py               # π₀.₅ prefix-conditioned model và objective
   training.py            # training/checkpoint helpers dùng bởi script 3

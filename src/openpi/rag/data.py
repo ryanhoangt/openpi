@@ -1,6 +1,6 @@
 """LIBERO samples with explicit split membership and action padding masks."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import dataclasses
 import json
 import operator
@@ -18,6 +18,63 @@ from openpi.shared import normalize
 from openpi.training import config as _config
 
 Partition = Literal["train", "evaluation"]
+
+
+@dataclasses.dataclass(frozen=True)
+class LiberoSchema:
+    """Column aliases and the RA-VLA gripper convention; stored images are preserved."""
+
+    image: str = "image"
+    wrist_image: str = "wrist_image"
+    state: str = "state"
+    actions: str = "actions"
+    convert_gripper: bool = False
+
+    @classmethod
+    def from_features(cls, features: Mapping) -> "LiberoSchema":
+        candidates = (
+            cls(),
+            cls(
+                "observation.images.image",
+                "observation.images.wrist_image",
+                "observation.state",
+                "action",
+                convert_gripper=True,
+            ),
+        )
+        matches = [
+            schema
+            for schema in candidates
+            if {schema.image, schema.wrist_image, schema.state, schema.actions} <= features.keys()
+        ]
+        if len(matches) != 1:
+            raise ValueError("Expected exactly one supported OpenPI or RA-VLA LIBERO column schema")
+        schema = matches[0]
+        if tuple(features[schema.state]["shape"]) != (8,) or tuple(features[schema.actions]["shape"]) != (7,):
+            raise ValueError("Expected LIBERO state [8] and actions [7]")
+        return schema
+
+    def canonicalize(self, raw: dict) -> dict:
+        raw = dict(raw)
+        for canonical in ("image", "wrist_image", "state", "actions"):
+            column = getattr(self, canonical)
+            if column in raw:
+                raw[canonical] = raw[column]
+        if "actions" in raw:
+            raw["actions"] = self.prepare_actions(raw["actions"])
+        if f"{self.actions}_is_pad" in raw:
+            raw["actions_is_pad"] = raw[f"{self.actions}_is_pad"]
+        return raw
+
+    def prepare_actions(self, actions) -> np.ndarray:
+        """Map GR00T's gripper [0, 1] to simulator/OpenPI [+1, -1]."""
+        actions = np.asarray(actions)
+        if self.convert_gripper:
+            if np.any((actions[..., -1] < 0) | (actions[..., -1] > 1)):
+                raise ValueError("Expected RA-VLA gripper actions in [0, 1]")
+            actions = actions.copy()
+            actions[..., -1] = 1 - 2 * actions[..., -1]
+        return actions
 
 
 @dataclasses.dataclass(frozen=True)
@@ -154,6 +211,8 @@ class LiberoDataset(torch.utils.data.Dataset):
         if data_config.norm_stats is not None and not {"state", "actions"} <= data_config.norm_stats.keys():
             raise ValueError("Normalization statistics must include state and actions")
         self.dataset = dataset
+        features = getattr(dataset.meta, "features", None)
+        self.schema = LiberoSchema.from_features(features) if features is not None else LiberoSchema()
         self.dataset_id = dataset_id
         self.data_config = data_config
         self.model_config = model_config
@@ -164,12 +223,14 @@ class LiberoDataset(torch.utils.data.Dataset):
             raise ValueError(f"No episodes for {dataset_id} in {partition}")
         self._episodes = {ep.episode_id: ep for ep in episodes}
         self._indices = []
+        self._episode_frames = {}
         for episode in episodes:
             metadata = dataset.meta.episodes[episode.episode_id]
             if dataset.meta.tasks[episode.task_id] not in metadata["tasks"]:
                 raise ValueError(f"Task does not match episode metadata: {episode}")
             start = int(dataset.episode_data_index["from"][episode.episode_id])
             stop = int(dataset.episode_data_index["to"][episode.episode_id])
+            self._episode_frames[episode] = range(len(self._indices), len(self._indices) + stop - start)
             self._indices.extend(range(start, stop))
         self._prepare = transforms.compose([*data_config.repack_transforms.inputs, *data_config.data_transforms.inputs])
         self._normalize = transforms.Normalize(data_config.norm_stats, use_quantiles=data_config.use_quantile_norm)
@@ -190,10 +251,12 @@ class LiberoDataset(torch.utils.data.Dataset):
         from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
 
         meta = LeRobotDatasetMetadata(dataset_id, root=root)
+        schema = LiberoSchema.from_features(meta.features)
         dataset = LeRobotDataset(
             dataset_id,
             root=root,
-            delta_timestamps={"actions": [i / meta.fps for i in range(model_config.action_horizon)]},
+            delta_timestamps={schema.actions: [i / meta.fps for i in range(model_config.action_horizon)]},
+            video_backend="pyav",
         )
         return cls(
             dataset,
@@ -207,8 +270,30 @@ class LiberoDataset(torch.utils.data.Dataset):
     def __len__(self) -> int:
         return len(self._indices)
 
+    @property
+    def episodes(self) -> tuple[EpisodeRef, ...]:
+        return tuple(self._episode_frames)
+
+    def episode_frames(self, episode: EpisodeRef) -> range:
+        """Indices into this selected dataset, not the underlying LeRobot table."""
+        return self._episode_frames[episode]
+
+    def episode_actions(self, episode: EpisodeRef) -> np.ndarray:
+        """Read raw [time, 7] actions for DTW, without decoding images when possible."""
+        frames = self.episode_frames(episode)
+        table = getattr(self.dataset, "hf_dataset", None)
+        if table is not None:
+            indices = self._indices[frames.start : frames.stop]
+            values = table.select_columns([self.schema.actions]).select(indices)[self.schema.actions]
+        else:
+            values = [self._read(index)[0][self.schema.actions][0] for index in frames]
+        actions = np.ascontiguousarray(np.stack([np.asarray(value) for value in values]), dtype=np.float64)
+        if actions.shape != (len(frames), 7) or not np.isfinite(actions).all():
+            raise ValueError(f"Expected finite raw LIBERO actions [time, 7] for {episode}")
+        return actions
+
     def _read(self, index: int) -> tuple[dict, SampleId, str, np.ndarray]:
-        raw = dict(self.dataset[self._indices[index]])
+        raw = self.schema.canonicalize(self.dataset[self._indices[index]])
         episode = self._episodes[int(raw["episode_index"])]
         frame_id, task_id = int(raw["frame_index"]), int(raw["task_index"])
         if task_id != episode.task_id:
@@ -256,6 +341,53 @@ class LiberoDataset(torch.utils.data.Dataset):
         """
         return compute_norm_stats([self])
 
+    def normalization_batches(self, batch_size: int = 4096) -> Iterator[dict[str, np.ndarray]]:
+        """Prepare current numeric values once per frame, without reading images.
+
+        The normal repack/data transforms still run, using dummy images that are
+        discarded. Normalization and model transforms (resize/tokenize/pad) do not.
+        """
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        table = getattr(self.dataset, "hf_dataset", None)
+        if table is not None:
+            table = table.select_columns([self.schema.state, self.schema.actions, "task_index", "episode_index"])
+            table = table.with_format("numpy")
+        dummy_image = np.zeros((1, 1, 3), dtype=np.uint8)
+        for start in range(0, len(self), batch_size):
+            prepared = []
+            if table is None:
+                for index in range(start, min(start + batch_size, len(self))):
+                    raw, _, _, is_pad = self._read(index)
+                    if is_pad[0]:
+                        raise ValueError("The current action cannot be padding")
+                    prepared.append(self._prepare(raw))
+            else:
+                rows = table.select(self._indices[start : start + batch_size])[:]
+                for i in range(len(rows[self.schema.state])):
+                    episode = self._episodes[int(rows["episode_index"][i])]
+                    if int(rows["task_index"][i]) != episode.task_id:
+                        raise ValueError(f"Sample task does not match split manifest: {episode}")
+                    prepared.append(
+                        self._prepare(
+                            {
+                                "state": rows[self.schema.state][i],
+                                "actions": self.schema.prepare_actions(rows[self.schema.actions][i])[None],
+                                "image": dummy_image,
+                                "wrist_image": dummy_image,
+                                "prompt": self.dataset.meta.tasks[episode.task_id],
+                            }
+                        )
+                    )
+            batch = {
+                "state": np.asarray([row["state"] for row in prepared], dtype=np.float64),
+                "actions": np.asarray([row["actions"][0] for row in prepared], dtype=np.float64),
+            }
+            for key, dim in (("state", 8), ("actions", 7)):
+                if batch[key].shape != (len(prepared), dim) or not np.isfinite(batch[key]).all():
+                    raise ValueError(f"Expected finite LIBERO {key} [frames, {dim}]")
+            yield batch
+
 
 def compute_norm_stats(datasets: Sequence[LiberoDataset]) -> dict[str, normalize.NormStats]:
     """Fit shared statistics on every train episode named by one manifest."""
@@ -271,13 +403,9 @@ def compute_norm_stats(datasets: Sequence[LiberoDataset]) -> dict[str, normalize
         raise ValueError("Supply every train dataset exactly once to fit statistics for this manifest")
     stats = {key: normalize.RunningStats() for key in ("state", "actions")}
     for dataset in datasets:
-        for index in range(len(dataset)):
-            raw, _, _, is_pad = dataset._read(index)  # noqa: SLF001
-            prepared = dataset._prepare(raw)  # noqa: SLF001
-            if is_pad[0]:
-                raise ValueError("The current action cannot be padding")
-            stats["state"].update(np.asarray(prepared["state"], dtype=np.float64)[None])
-            stats["actions"].update(np.asarray(prepared["actions"][0], dtype=np.float64)[None])
+        for batch in dataset.normalization_batches():
+            for key, running in stats.items():
+                running.update(batch[key])
     return {key: value.get_statistics() for key, value in stats.items()}
 
 
