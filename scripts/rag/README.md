@@ -1,7 +1,8 @@
-# RA-VLA on pi0.5: data, encoding and retriever training
+# RA-VLA on pi0.5: data, retrieval and demo conditioning
 
 Implemented units: LIBERO data preparation/contracts, a fixed image/text snapshot,
 `0_prepare_libero.py`, `1_train_retriever.py`, and `2_build_memory.py`.
+The `RAPi05` model unit adds demo-prefix conditioning to the native policy.
 Subsequent units will add `3_train_ravla.py` and `4_serve_ravla.py`, following the
 original RA-VLA workflow.
 See the [implementation plan](../../docs/ravla_pi05_implementation_plan.md).
@@ -99,7 +100,8 @@ JAX_PLATFORMS=cpu .venv-ravla/bin/python scripts/rag/1_train_retriever.py \
 
 The command uses the 750-step defaults. For a small integration check, add
 `--num-trajs 1 --num-frames 2 --num-iterations 2` and use a fresh smoke output path.
-The default 400-observation batch has not been validated for GPU memory usage.
+The completed local 750-step run used batch 400, with about 33.96 GiB peak
+PyTorch-allocated GPU memory.
 
 ### Custom episode selections
 
@@ -436,6 +438,120 @@ task/episode filtering and cached-key recomputation passed; audited keys matched
 exactly. Build the experiment memories separately with the completed full
 retriever and the desired support recipe.
 
+## Model unit: demo-prefix conditioning
+
+`openpi.rag.ravla.RAPi05` wraps an independently loaded native `PI0Pytorch` policy.
+It owns that policy without copying or freezing its weights. A converted base
+checkpoint must be loaded into the native policy **before** wrapping it; the
+wrapper's state dict uses the `policy.*` namespace plus the new demo modules.
+Save the base model config and `DemoPrefixConfig` alongside future RA checkpoints.
+
+```python
+from openpi.rag.ravla import DemoPrefixConfig, RAPi05
+
+# base_policy is a native PI0Pytorch loaded from the converted pi05_base weights.
+model = RAPi05(base_policy, DemoPrefixConfig(max_demos=1)).to(device)
+context = memory.retrieve(
+    query_keys,
+    tasks=query_tasks,
+    exclude_episodes=query_episodes,  # Required for train memory.
+).to(device)
+
+model.train()
+elementwise_loss = model(batch.observation, batch.actions, context=context)
+# Native Gaussian flow-matching MSE, with the dataset's valid action mask.
+loss = (elementwise_loss * batch.action_mask).sum() / batch.action_mask.sum()
+
+model.eval()
+actions = model.sample_actions(
+    batch.actions.device, batch.observation, context=context, num_steps=10,
+)
+```
+
+For each demo the prefix contains its image/text embeddings followed by action
+tokens; all demo segments precede the current image/text prefix. The new modules
+are an action projection `32 → policy prefix width` (2048 for standard pi0.5),
+learned action-time embeddings, three role embeddings (demo observation, demo
+action, current observation), and a learned demo-segment embedding. `max_demos`
+defaults to 1 and bounds K. The native action expert and joint-attention layers
+are reused. Prefix tokens attend bidirectionally; the noisy-action suffix reads
+the prefix while prefix tokens do not read the suffix.
+
+The wrapper consumes `DemoContextBatch` directly; it does not invoke the retriever
+or memory loader. It keeps the entire demo token sequence, independent of prompt
+token limits. Invalid prefix tokens, invalid action dimensions and padded action
+timesteps are masked before projection/attention; even NaN payloads in masked
+positions are ignored. Extra fully padded demos do not affect valid predictions.
+Finite checks apply to valid demo values. All model payload tensors must be on
+the same device. Newly initialized modules start in FP32 and are cast at token
+boundaries to match a BF16 backbone.
+
+`context=None` delegates training loss and eager sampling to the original native
+methods. The wrapper bypasses the base constructor's compiled sampling attribute;
+compilation is left to a later integration layer. `forward()` follows native
+training preprocessing (`train=True`), including its image augmentations.
+For deterministic diagnostic forwards, use `predict_velocity(..., train=False)`.
+The objective remains Gaussian flow matching; retrieved-action initialization
+and adherence loss belong to the next unit.
+
+Useful lower-level APIs are `encode_prefix`, `velocity_from_prefix`, `build_cache`
+and `velocity_from_cache`. In eval mode, `build_cache` computes prefix K/V once;
+cached denoising uses the unchanged native suffix path and checks that cache length
+does not grow. Position IDs count valid tokens, consistently between joint and
+cached forwards, including unequal padding across batch rows.
+
+Freeze settings remain a trainer decision. Tests freeze PaliGemma with
+`model.policy.paligemma_with_expert.paligemma.requires_grad_(requires_grad=False)`
+and verify that gradients still pass through its computations to demo actions,
+roles, temporal/segment embeddings and live demo prefix tensors. There is no
+`no_grad`/detach around the joint transformer in the training path. Cache creation
+and action sampling are inference-only; the wrapper preserves the independent
+frozen retrieval encoder workflow.
+
+If policy vision/text embedding weights change, re-encode raw demo references
+using the current policy before supplying context. Fixed-snapshot memory prefixes
+remain suitable for retrieval, while their policy use requires matching weights.
+
+CPU checks run actual patched Gemma layers and the native two-expert attention
+implementation at small dimensions, with a tiny vision encoder. They cover
+no-context loss/sampling parity, masks/padded K, live/frozen-backbone gradients,
+BF16 input handling, joint/cached velocity parity, immutable caches, Gaussian
+Euler sampling, state-dict round trip and LeRobot → memory → retrieval → policy.
+
+```bash
+JAX_PLATFORMS=cpu .venv-ravla/bin/python -m pytest src/openpi/rag/ravla_test.py -q -ra
+```
+
+A separate manual test requires an allocated GPU and the real artifacts:
+
+```bash
+JAX_PLATFORMS=cpu \
+OPENPI_PI05_TORCH_CHECKPOINT=/mnt/data/vhoangth2/repos/openpi/checkpoints/pi05_base_pytorch \
+OPENPI_RAG_MEMORY_PATH=/mnt/data/vhoangth2/repos/openpi/data/rag/gos_to_long/train \
+.venv-ravla/bin/python -m pytest \
+  src/openpi/rag/ravla_test.py::test_real_pi05_memory_prefix_gpu_smoke -q -ra
+```
+
+That test checks a real-memory forward/backward, frozen-VLM gradients, BF16
+joint/cache agreement and short sampling. It is skipped in CPU-only allocations.
+It also compares no-context sampling exactly against the native baseline and
+checks prefix K/V contents remain unchanged across denoising calls.
+
+The full-weight smoke **passed on H100 80 GB in allocation 71656**, using real
+`pi05_base` weights and a context from the built train memory (synthetic current
+query observations). Batch 1 / K=1 uses 1,946 physical prefix tokens; peak
+PyTorch allocation was about 14.61 GiB. All four new module groups had finite,
+nonzero gradients while frozen PaliGemma parameters had no gradients. This is an
+execution/gradient check, rather than a policy-quality evaluation.
+
+Native BF16 joint/cached attention is not bit-exact: normalized RMSE was 0.643%
+with demos and 0.624% for the native baseline, with max absolute errors 0.0592
+and 0.0392. The BF16 test therefore bounds normalized RMSE below 1% and records
+the baseline control. A full-width FP32 oracle disables TF32 and checks
+`atol=rtol=1e-4`; measured max error was 9.78e-6. Runtime model code was unchanged
+during this investigation. Reports and the successful pytest log are saved at
+`data/rag/pi05_prefix_smoke_71656/`.
+
 ```python
 from openpi.rag.retriever import ActionAwareRetriever
 
@@ -445,8 +561,9 @@ keys = retriever(prefix)  # prefix and retriever must be on the same device
 
 ## Checks
 
-CPU tests use small models and an actual locally created LeRobot dataset; they
-do not download weights or require the Transformers patches:
+CPU tests use small models and an actual locally created LeRobot dataset without
+downloading weights. The native-Gemma adapter tests require the pinned Transformers
+patches described above:
 
 ```bash
 JAX_PLATFORMS=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 \

@@ -1,7 +1,8 @@
 # Kế hoạch triển khai RA-VLA trên π₀.₅ / LIBERO
 
-Trạng thái: bước 1 đã commit ở `cb95f5c`, bước 2 ở `a65895e`;
-bước 3 đã triển khai, đang chờ review, chưa stage/commit.
+Trạng thái: bước 1 đã commit ở `cb95f5c`, bước 2 ở `a65895e`, bước 3 ở `3d9bc55`.
+Bước 4 đã triển khai và kiểm tra CPU + GPU với weights thật, đang chờ review;
+chưa stage/commit.
 Xem [hướng dẫn sử dụng](../scripts/rag/README.md).
 
 Kiểm tra ngày 2026-12-27 trong `.venv-ravla`, trên H100 80 GB / 8 CPU / 64 GB RAM:
@@ -58,6 +59,48 @@ Audit xác nhận hashes, task filtering, train episode exclusion, BF16 prefixes
 action masks và keys tính lại từ cached prefixes khớp chính xác cho task được
 kiểm tra (`max_abs_error=0`). Chưa build recipe đầy đủ 3 demos/task, stride 4
 hoặc đánh giá retrieval quality/task success.
+
+Artifacts thực nghiệm hiện tại: retriever chính đã hoàn tất 750 steps; full memory
+với 3 demos/task, stride 4 tại `data/rag/gos_to_long/{train,evaluation}` gồm
+2.986 train entries và 2.045 held-out entries. Audit tất cả action chunks khớp
+parquet gốc, hashes/padding/task/episode filtering pass. Đối chiếu 427 keys CPU
+với GPU high/TF32 cho cosine tối thiểu 0.9999997; xem `validation.json` trong thư
+mục artifacts. Đây là kiểm tra tính đúng pipeline, chưa đánh giá task success.
+
+Bước 4 bổ sung `RAPi05` trong `rag/ravla.py`: wrapper giữ native policy, thêm
+demo action projection, temporal/role/demo-segment embeddings, prefix masks và
+position IDs. `context=None` dùng native loss/sampler eager; context có dạng
+`DemoContextBatch` từ memory. Joint forward giữ gradient xuyên frozen VLM;
+inference cache prefix một lần và dùng native denoise path không mutate cache.
+Wrapper không tự freeze policy, không detach live demo prefixes. Gaussian flow
+vẫn là objective/source mặc định, chưa thêm retrieved initialization/adherence.
+
+CPU checks trên session 71637 (4 CPUs, 32 GB RAM): **14 tests mới pass**, dùng
+patched Gemma thật ở kích thước nhỏ và tiny vision encoder. Bao gồm parity
+no-context, BF16, masked NaN payloads, padded K, live/frozen-VLM gradients,
+joint/cache parity với padding khác nhau giữa batch rows, cache immutability,
+Gaussian Euler direction, serialization và LeRobot → memory → retrieval → policy.
+Manual GPU test được chạy bổ sung trên session 71656, xem kết quả bên dưới.
+Regression toàn bộ RAG trên session CPU này: **97 tests pass, 4 manual tests
+skip**, trong 39 giây. Ruff check/format và git diff check pass. Thay đổi bước 4
+chỉ gồm model adapter, tests và tài liệu; chưa sửa baseline model/Transformers
+patches, chưa stage/commit. Session 71637 của người dùng được giữ nguyên.
+
+GPU smoke trên H100 80 GB / 8 CPUs / 64 GB RAM, session 71656: **1 test pass**
+với `pi05_base`, context lấy từ full train memory, batch 1 / K=1 / prefix 1.946 tokens.
+Forward/backward cho gradients hữu hạn và khác 0 ở action projection, temporal,
+role và demo-segment embeddings; VLM frozen không có gradients. No-context
+sampling khớp baseline chính xác; KV cache giữ nguyên cả length và values qua
+nhiều denoise calls; context sampling hữu hạn. Peak allocated VRAM ~14,61 GiB.
+
+Đã đối chiếu sai số số học full/cached: BF16 normalized RMSE 0,643% với demo
+và 0,624% với baseline native (max abs lần lượt 0,0592 / 0,0392). FP32 oracle
+khớp với max abs 9,78e-6. Vì BF16 có drift ngay ở baseline do hai đường attention
+dùng GEMM shapes khác nhau, test BF16 dùng normalized RMSE <1% cùng baseline
+control; FP32 kiểm tra chặt `atol=rtol=1e-4`. Không thay đổi model runtime để
+vượt test. Artifacts tại `data/rag/pi05_prefix_smoke_71656/`; query observations
+synthetic, demo context/weights thật; chưa đánh giá policy quality/task success.
+Allocation 71656 của người dùng được giữ nguyên sau test.
 
 ## Phạm vi và giả định cho bản đầu
 
