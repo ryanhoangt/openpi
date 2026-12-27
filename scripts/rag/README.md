@@ -4,8 +4,8 @@ Implemented units: LIBERO data preparation/contracts, a fixed image/text snapsho
 `0_prepare_libero.py`, `1_train_retriever.py`, and `2_build_memory.py`.
 The `RAPi05` model unit adds demo-prefix conditioning to the native policy.
 `objectives.py` adds retrieved-action flow initialization and the adherence loss.
-Subsequent units will add `3_train_ravla.py` and `4_serve_ravla.py`, following the
-original RA-VLA workflow.
+`3_train_ravla.py` trains this model end to end with checkpoint/resume support.
+The next unit will add `4_serve_ravla.py`, following the original RA-VLA workflow.
 See the [implementation plan](../../docs/ravla_pi05_implementation_plan.md).
 
 ## Environment
@@ -678,7 +678,7 @@ gradients and action sampling starting at the exact training source. Peak alloca
 VRAM was about **37.08 GiB** for this two-branch, batch-2 backward probe. It uses
 margin **100 only to force an active hinge in the gradient test**; the default
 margin remains 0.01. Reports are at `data/rag/pi05_objectives_smoke_71656/`.
-This is a pipeline/gradient test; no RA policy has been trained or evaluated yet.
+That objective test predates the stage-3 trainer below and does not evaluate task success.
 
 ```bash
 JAX_PLATFORMS=cpu \
@@ -688,6 +688,123 @@ OPENPI_RAG_RETRIEVER_CHECKPOINT="$PWD/checkpoints/rag/retriever/gos_to_long" \
 .venv-ravla/bin/python -m pytest \
   src/openpi/rag/objectives_test.py::test_real_ra_objective_gpu_smoke -q -ra
 ```
+
+## Stage 3: train the RA policy
+
+The script follows the original RA-VLA stage-3 recipe: AdamW, learning rate
+`2e-4`, weight decay `1e-5`, gradient clipping `1.0`, cosine schedule, three
+epochs, margin `0.01`, and adherence weight `0.1`. The default microbatch is 2
+with 16 accumulation steps, giving effective batch **32** on a single device.
+`--batch-size` counts queries per microbatch; each query also uses relevant and
+irrelevant demo contexts. Change these two batch flags together to fit VRAM.
+Training is eager and uses the native model's gradient checkpointing.
+
+```bash
+RAVLA_DATASETS=/mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA/ra-vla-official-assets/ravla_code/ravla_code_no_model/datasets
+JAX_PLATFORMS=cpu .venv-ravla/bin/python scripts/rag/3_train_ravla.py \
+  --retriever-path checkpoints/rag/retriever/gos_to_long \
+  --memory-path data/rag/gos_to_long/train \
+  --pretrained-model-path checkpoints/pi05_base_pytorch \
+  --vla-path checkpoints/rag/vla/gos_to_long_frozen \
+  --dataset-ids ravla/libero_spatial ravla/libero_object ravla/libero_goal \
+  --dataset-paths "$RAVLA_DATASETS/libero_spatial" "$RAVLA_DATASETS/libero_object" "$RAVLA_DATASETS/libero_goal" \
+  --profile frozen_vlm \
+  --batch-size 2 --gradient-accumulation 16 \
+  --num-epochs 3 --num-workers 2
+```
+
+Use an allocated GPU for real training. This command runs the complete recipe;
+the implementation smoke tests use only a few updates.
+
+Two explicit profiles apply PyTorch `requires_grad` settings:
+
+| Profile | Policy parameters | Demo observations |
+| --- | --- | --- |
+| `frozen_vlm` (default) | Freeze the complete PaliGemma VLM, including SigLIP, projector, text embeddings and language layers; train the action expert, native action/time projections and new demo modules | Use the fixed cached pre-LLM prefixes |
+| `full_ft` | Fine-tune the policy backbone and action/demo modules | Resolve raw episode/frame references and encode through the current policy, retaining gradients |
+
+Both profiles use a separate **fixed base encoder and frozen retriever** for
+lookup. On resume this encoder is copied from the original base checkpoint
+before actor weights are restored. A full-fine-tuned actor never supplies keys
+to a memory built with the base snapshot. Raw demo observations have no random
+image augmentation; each query is augmented/encoded once and shared by the two
+loss branches. Negative contexts prefer different tasks within the microbatch;
+singleton or single-task microbatches use a random other-task memory context.
+A corpus containing only one task needs distinct in-batch contexts for adherence.
+Positive lookup excludes every frame of the query episode.
+
+Epochs shuffle all train frames and drop the last incomplete effective batch.
+For this split, the default is `3 * floor(171996 / 32) = 16122` optimizer steps.
+Set `--num-steps N` to override the epoch budget. `--stop-after-steps N` stops at
+absolute step N **while keeping the original planned budget/cosine schedule**;
+it is useful for a short run followed by resume. For example, pass
+`--num-steps 100 --stop-after-steps 2` initially, then use the same arguments with
+`--resume` and omit `--stop-after-steps` to continue to step 100. The batch size,
+accumulation, planned steps, profile, objective, seed and source identities must
+match. Worker count and print/save intervals may change.
+
+Every optimizer step appends `metrics.jsonl` with total/MSE/margin losses, learning
+rate, gradient norm, timing, query IDs and both demo IDs. INFO output prints the
+first update, every `--print-interval` updates (default 20), and the last update.
+This version uses local logs and supports one CPU/GPU device; distributed
+training, compilation and W&B integration are separate follow-ups.
+
+Checkpoint directories `step_00001000/` contain:
+
+- `model.safetensors`: the entire `RAPi05` state, including the native policy and new modules.
+- `config.json`: RA architecture, native model config, prefix config, objective and profile.
+- `training_state.pt`: optimizer, scheduler, global step, Python/NumPy/Torch/CUDA RNGs and negative-sampling RNG.
+- `training_config.json`, `norm_stats.json`, and `split.json`.
+- `checkpoint.json`: hashes for those artifacts and the base/retriever/memory/data contract.
+
+The large memory and retrieval weights are referenced by path and SHA-256 rather
+than copied per checkpoint. Preserve these source artifacts for resume/serving.
+Checkpoints are written in a temporary directory and renamed only after all
+files and hashes are complete. Save happens at optimizer boundaries, every
+`--save-interval` updates (default 1000) and at the last requested update.
+`latest.json` points to the latest saved checkpoint; resume finds completed step
+directories and ignores temporary directories. Existing runs require `--resume`.
+Uncheckpointed metric records are archived and trimmed on resume, so steps do not
+duplicate in the active log. `progress.json` records the latest invocation;
+`completed.json` is written only after the entire planned budget has finished.
+
+Source hashes, the train-only memory partition, episode exclusion capacity,
+normalization and architecture are checked before loading the large policy.
+Memory shard hashes are verified by default; `--no-verify-memory-hashes` skips
+the expensive shard rehash only when deliberately reusing trusted local assets.
+
+### Trainer verification
+
+The trainer adds **15 tests** using real patched tiny Gemma models and a local
+LeRobot dataset/retriever/memory. They check both freeze profiles, live demo
+gradients, checkpoint output parity, corrupted/incompatible artifacts, singleton
+negatives, output protection, and interrupted logs/checkpoints. An uninterrupted
+four-step run and a two-step stop/resume match **exactly** in weights and all
+nontiming metrics for both profiles. The frozen-profile resume also changes from
+one spawned data worker to zero workers. Full RAG regression: **129 passed,
+5 manual tests skipped**; the trainer tests were rerun after final changes.
+
+Real GPU CLI smoke tests passed on H100 80 GB in allocation 71656, using the
+original converted `pi05_base`, the completed 750-step retriever, full train memory
+and real LIBERO data:
+
+| Profile | Updates | Microbatch / accumulation | Peak allocated VRAM |
+| --- | --- | --- | --- |
+| `frozen_vlm` | 1 update, save, new process resumes to step 2 | 1 / 1 | 12.94 GiB |
+| `full_ft` | 1 update, including live positive/negative demo encoding | 1 / 1 | 33.99 GiB |
+
+These numbers include the fixed retrieval encoder and both adherence branches.
+They do not measure the default effective-batch-32 recipe or task success.
+Both runs have finite loss/gradients, active adherence margins with the default
+`0.01` margin, changed action/demo weights and unchanged retrieval components.
+An audit of saved tensors confirms all 603 VLM tensors stay identical to base in
+the frozen run; the full-fine-tune run changes vision, projector, text embeddings
+and language-layer weights. Checkpoint hashes and optimizer/scheduler step counters
+also pass verification, and base/retriever source weight hashes remain unchanged.
+Reports and logs are at `data/rag/pi05_training_smoke_71656/`; smoke checkpoints
+are at `checkpoints/rag/vla/gos_to_long_smoke_{frozen,full}_71656/`.
+Full-fine-tune resume exactness was tested on the deterministic CPU fixture;
+the real GPU resume smoke uses the frozen profile.
 
 ## Checks
 

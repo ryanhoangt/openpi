@@ -1,9 +1,27 @@
 # Kế hoạch triển khai RA-VLA trên π₀.₅ / LIBERO
 
 Trạng thái: bước 1 đã commit ở `cb95f5c`, bước 2 ở `a65895e`, bước 3 ở `3d9bc55`,
-bước 4 ở `493d601`. Bước 5 đã triển khai và kiểm tra CPU + GPU với weights thật;
-đang chờ review, chưa stage/commit.
+bước 4 ở `493d601`, bước 5 ở `6c11cd8`. Bước 6 đã triển khai và test;
+chưa stage/commit.
 Xem [hướng dẫn sử dụng](../scripts/rag/README.md).
+
+Bước 6 bổ sung `scripts/rag/3_train_ravla.py` và `rag/training.py`: nối toàn bộ
+data → frozen retrieval → memory → RA loss; profile `frozen_vlm` / `full_ft`,
+gradient accumulation, INFO/JSONL logging và checkpoint atomic ở optimizer boundary.
+Retrieval encoder luôn copy từ base gốc trước khi restore policy; full fine-tune
+đọc raw demo references, encode qua policy hiện tại và giữ gradients. Checkpoint
+chứa model/RA configs, optimizer/scheduler/step, Python/NumPy/Torch/CUDA và negative
+sampling RNGs, norms/split và identities/hashes của các source artifacts.
+
+Thêm 15 tests, tổng regression **129 pass / 5 manual skip**. CPU fixture xác nhận
+weights và metrics (trừ timing) khớp chính xác giữa chạy 4 steps và dừng ở step 2
+rồi resume cho cả hai profiles; kiểm tra thêm spawned worker → zero-worker resume,
+output parity khi load checkpoint, freeze/update, live demo gradients và lỗi artifacts.
+GPU CLI smoke trên H100 80 GB / session 71656 dùng base/retriever/memory/data thật:
+frozen 1 step rồi resume step 2 (**12.94 GiB** peak), full fine-tune 1 step
+(**33.99 GiB** peak), đều microbatch 1 / accumulation 1 và loss/gradients hữu hạn.
+Artifacts tại `data/rag/pi05_training_smoke_71656/`; chưa train recipe đầy đủ hoặc
+đánh giá LIBERO success rate.
 
 Kiểm tra ngày 2026-12-27 trong `.venv-ravla`, trên H100 80 GB / 8 CPU / 64 GB RAM:
 **56 tests pass**, gồm parity chính xác với `pi05_base` thật và smoke test CLI train

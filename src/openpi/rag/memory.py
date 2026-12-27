@@ -324,7 +324,7 @@ class DemonstrationMemory:
         ):
             raise ValueError("Supply one query episode per train query")
         queries_cpu = F.normalize(queries.detach().float().cpu(), dim=-1)
-        rows, scores, references = [], [], []
+        selections = []
         for query, task, excluded in zip(queries_cpu, tasks, exclude_episodes, strict=True):
             if task not in self._tasks:
                 raise ValueError(f"No memory for task {task}")
@@ -339,6 +339,34 @@ class DemonstrationMemory:
             similarity = record["keys"][candidates].float() @ query
             order = torch.argsort(similarity, descending=True, stable=True)[:k]
             indices = candidates[order].tolist()
+            selections.append((task, indices, similarity[order]))
+        return self._gather_context(selections).to(queries.device)
+
+    @property
+    def task_keys(self) -> tuple[tuple[str, int], ...]:
+        return tuple(sorted(self._tasks))
+
+    def sample_context(self, tasks: Sequence[tuple[str, int]], *, k: int = 1, rng: random.Random) -> DemoContextBatch:
+        """Sample unrelated contexts for adherence, without pretending they are retrieval queries.
+
+        Callers choose tasks different from their query tasks. This API does not
+        implement query episode exclusion; positive training contexts use retrieve().
+        """
+        if not tasks or k < 1:
+            raise ValueError("Supply nonempty tasks and positive k")
+        selections = []
+        for task in tasks:
+            if task not in self._tasks or len(self._tasks[task]["sources"]) < k:
+                raise ValueError(f"Insufficient memory entries for task {task}")
+            indices = rng.sample(range(len(self._tasks[task]["sources"])), k)
+            selections.append((task, indices, torch.zeros(k)))
+        return self._gather_context(selections)
+
+    def _gather_context(self, selections) -> DemoContextBatch:
+        rows, scores, references = [], [], []
+        k = len(selections[0][1])
+        for task, indices, similarity in selections:
+            record = self._tasks[task]
             with safe_open(self.directory / record["file"], framework="pt", device="cpu") as shard:
                 rows.extend(
                     {
@@ -347,7 +375,7 @@ class DemonstrationMemory:
                     }
                     for index in indices
                 )
-            scores.append(similarity[order])
+            scores.append(similarity)
             references.append(
                 tuple(
                     RawObservationRef(record["sources"][index], record["dataset_root"], record["prompt"])
@@ -362,7 +390,7 @@ class DemonstrationMemory:
         if masks.dtype != torch.bool or not masks.any(dim=-1).all():
             raise ValueError("Invalid memory token masks")
         tensors = {
-            key: torch.stack([row[key] for row in rows]).unflatten(0, (len(tasks), k))
+            key: torch.stack([row[key] for row in rows]).unflatten(0, (len(selections), k))
             for key in ("actions", "action_mask", "keys")
         }
         if (
@@ -373,9 +401,9 @@ class DemonstrationMemory:
         ):
             raise ValueError("Invalid cached actions, masks or prefix values")
         return DemoContextBatch(
-            prefixes.unflatten(0, (len(tasks), k)),
-            masks.unflatten(0, (len(tasks), k)),
+            prefixes.unflatten(0, (len(selections), k)),
+            masks.unflatten(0, (len(selections), k)),
             scores=torch.stack(scores),
             references=tuple(references),
             **tensors,
-        ).to(queries.device)
+        )

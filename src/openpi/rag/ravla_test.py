@@ -62,6 +62,10 @@ class _TinyPaliGemma(nn.Module):
     def language_model(self):
         return self.model.language_model
 
+    @property
+    def vision_tower(self):
+        return self.model.vision_tower
+
 
 class _TinyExperts(PaliGemmaWithExpertModel):
     """Native patched Gemma and native joint-attention code; only vision is tiny."""
