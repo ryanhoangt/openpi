@@ -5,7 +5,8 @@ Implemented units: LIBERO data preparation/contracts, a fixed image/text snapsho
 The `RAPi05` model unit adds demo-prefix conditioning to the native policy.
 `objectives.py` adds retrieved-action flow initialization and the adherence loss.
 `3_train_ravla.py` trains this model end to end with checkpoint/resume support.
-The next unit will add `4_serve_ravla.py`, following the original RA-VLA workflow.
+`4_serve_ravla.py` serves RA checkpoints through the existing OpenPI WebSocket
+protocol. The next unit will add held-out LIBERO rollouts and evaluation.
 See the [implementation plan](../../docs/ravla_pi05_implementation_plan.md).
 
 ## Environment
@@ -805,6 +806,160 @@ Reports and logs are at `data/rag/pi05_training_smoke_71656/`; smoke checkpoints
 are at `checkpoints/rag/vla/gos_to_long_smoke_{frozen,full}_71656/`.
 Full-fine-tune resume exactness was tested on the deterministic CPU fixture;
 the real GPU resume smoke uses the frozen profile.
+
+## Stage 4: serve an RA checkpoint
+
+The loader uses the saved RA architecture/objective/profile, the checkpoint's
+train-only normalization, and matching base/retriever/memory identities. A plain
+vanilla `model.safetensors` is rejected. `--checkpoint-path` accepts either an
+individual `step_XXXXXXXX/` directory or a training run directory with an atomic
+`latest.json` pointer. Loading a run selects that checkpoint once; a running server
+does not automatically switch weights when training publishes a newer step.
+
+For example, **inside an allocated GPU compute shell**, after a real training
+checkpoint has been saved:
+
+```bash
+cd /mnt/data/vhoangth2/repos/openpi
+JAX_PLATFORMS=cpu .venv-ravla/bin/python scripts/rag/4_serve_ravla.py \
+  --checkpoint-path checkpoints/rag/vla/gos_to_long_fullft \
+  --pretrained-model-path checkpoints/pi05_base_pytorch \
+  --retriever-path checkpoints/rag/retriever/gos_to_long \
+  --memory-path data/rag/gos_to_long/evaluation \
+  --partition evaluation \
+  --device cuda \
+  --k 1 --denoising-steps 10 \
+  --host 0.0.0.0 --port 8000
+```
+
+If your allocation shell is still on the login node, launch that Python command
+through `srun --jobid="$SLURM_JOB_ID" --overlap` with CPU/RAM requests fitting
+the allocation. `--device cpu` is also available. Production-size serving has
+not yet been smoke-tested in this unit; the CPU validation below uses small models.
+No additional packages or Transformers patch changes are required.
+
+Use the **evaluation** memory for held-out rollouts, with the original training
+retriever and base snapshot. Its index/support may differ from the train memory;
+the base, retriever, normalization, split, preprocessing and architecture identities
+must match. The loader checks checkpoint artifact hashes (including the optimizer
+file, without unpickling it), retriever hashes and memory shards before loading
+the large actor. Keep the completed step directory's artifacts together.
+
+Profile handling follows the checkpoint:
+
+- `frozen_vlm`: use the memory's cached demo prefixes. On load, verify that the
+  actor's vision/projector/text embeddings still match the original snapshot.
+- `full_ft`: validate raw dataset roots/metadata recorded in memory and re-encode
+  the selected demo observations through the loaded actor. A bounded cache stores
+  CPU observations, not stale prefixes. Raw demo datasets must remain available
+  at their recorded locations. No global frame index is substituted for the
+  recorded episode-local frame ID.
+
+Lookup always uses an independent encoder copied from the **original base before
+actor weights are restored**, plus the frozen retriever. All serving modules are
+frozen and in eval mode. Inference follows the objective flags saved with the
+checkpoint; adherence is a training loss and has no extra inference branch.
+Sampling is eager. `--k` defaults to the checkpoint's trained demo count and cannot
+exceed its prefix capacity; denoising defaults to pi05's 10 steps.
+
+### Client observations and task identity
+
+The standard OpenPI client and LIBERO evaluator request format is retained:
+
+```python
+from openpi_client.websocket_client_policy import WebsocketClientPolicy
+
+client = WebsocketClientPolicy(host="worker-0", port=8000)
+metadata = client.get_server_metadata()
+result = client.infer({
+    "observation/state": state,             # raw [8] simulator state
+    "observation/image": image,             # RGB uint8 HWC or float [0,1] CHW
+    "observation/wrist_image": wrist_image,
+    "prompt": task_description,
+})
+actions = result["actions"]                 # [10, 7] for pi05_libero
+```
+
+Images may be HWC or CHW; floats must lie in `[0,1]`, integers must be uint8.
+Keep the existing LIBERO client's camera rotation/resize convention; the server
+does not rotate images again. It reuses OpenPI's LIBERO transforms, quantile
+normalization, tokenizer, resizing, padding and output transforms. The returned
+seven actions are unnormalized simulator deltas with the canonical OpenPI gripper
+convention; there is no second `1-2*x` conversion at inference. Future actions or
+labels in an input dictionary are never forwarded to the query model.
+
+By default, the instruction is matched to the memory's task catalog after case
+and whitespace normalization. There is **no fuzzy matching or template parsing**.
+Unknown/ambiguous instructions fail. Alternatively provide explicit task metadata:
+
+```python
+observation["task"] = {"dataset_id": "ravla/libero_10", "task_id": task_id}
+```
+
+Use the namespaced IDs advertised in `metadata["tasks"]`; a benchmark's numeric
+index should not be assumed to be the dataset task ID. If a prompt is also
+provided, it must agree with that task. If omitted, the canonical task instruction
+is supplied. `--default-prompt` is a fallback for requests with neither prompt nor
+explicit task and is validated against the catalog at startup.
+
+`--partition train` is intended for offline train-memory diagnostics: each request
+must also supply the **actual query source** `task.episode_id`, and retrieval
+excludes the complete episode. Online held-out rollouts use evaluation memory and
+need no dataset episode ID. Task IDs are always local to their dataset namespace.
+
+### Responses, reproducibility and verification
+
+Every response contains `actions` and `policy_timing` with preprocessing,
+retrieval, live-demo encoding, sampling, postprocessing and total milliseconds.
+CUDA phase timings synchronize the device. The existing WebSocket server adds
+`server_timing`. `--debug-retrieval` additionally returns/logs selected source IDs
+and cosine scores. Connection metadata includes the checkpoint, profile, step,
+objective flags, memory identity/partition, task catalog, K and action shape.
+`--server-id` adds a label to the handshake metadata.
+
+Each call builds a fresh prefix/KV cache. The local policy serializes calls and
+uses a private seeded Torch generator, so model loading or another policy's RNG
+does not affect source fallback noise. Local `policy.reset()` resets that
+generator; the existing WebSocket client's `reset()` does not send a reset RPC.
+For direct debugging, `policy.infer(obs, noise=array)` accepts normalized noise of
+shape `[horizon,32]`; this keyword is not part of the WebSocket request schema.
+
+CPU serving tests use the actual patched tiny Gemma two-expert model, a trained
+retriever, a stage-3 checkpoint and disjoint held-out LeRobot memory. They check
+both profiles, training/inference preprocessing parity, output unnormalization,
+live actor demo encodings, fixed retrieval, task ambiguity, episode exclusion,
+interleaved request cache isolation, corrupted artifacts and actual WebSocket
+client/server round-trips including `/healthz`. On 2026-12-28 in allocation 71774
+(4 CPUs, 32 GiB RAM), **18 serving tests passed**; full RAG regression was
+**147 passed / 6 manual tests skipped**. Reports are at
+`data/rag/pi05_serving_cpu_71774/validation.json`. Run in the CPU allocation:
+
+```bash
+srun --jobid=71774 --overlap --ntasks=1 --cpus-per-task=4 --mem=32G \
+  --chdir=/mnt/data/vhoangth2/repos/openpi \
+  env CUDA_VISIBLE_DEVICES= JAX_PLATFORMS=cpu OMP_NUM_THREADS=4 \
+      MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
+  .venv-ravla/bin/python -m pytest src/openpi/rag/policy_test.py -m 'not manual' -q
+```
+
+When a GPU allocation is available, the real-checkpoint inference smoke is ready
+to run explicitly (the checkpoint can also be an earlier completed smoke run):
+
+```bash
+JAX_PLATFORMS=cpu \
+OPENPI_PI05_TORCH_CHECKPOINT="$PWD/checkpoints/pi05_base_pytorch" \
+OPENPI_RAG_RETRIEVER_CHECKPOINT="$PWD/checkpoints/rag/retriever/gos_to_long" \
+OPENPI_RAG_SERVING_MEMORY_PATH="$PWD/data/rag/gos_to_long/evaluation" \
+OPENPI_RAG_POLICY_CHECKPOINT="$PWD/checkpoints/rag/vla/gos_to_long_fullft" \
+OPENPI_RAG_SERVING_DEVICE=cuda \
+OPENPI_RAG_SERVING_REPORT="$PWD/data/rag/pi05_serving_gpu/validation.json" \
+.venv-ravla/bin/python -m pytest \
+  src/openpi/rag/policy_test.py::test_real_checkpoint_serving_smoke -q -ra
+```
+
+That smoke selects a held-out query episode outside the support set and checks
+finite `[horizon,7]` output, repeatability after local RNG reset, retrieved task/source
+IDs and frozen serving parameters. It does not measure LIBERO task success.
 
 ## Checks
 

@@ -1,9 +1,27 @@
 # Kế hoạch triển khai RA-VLA trên π₀.₅ / LIBERO
 
 Trạng thái: bước 1 đã commit ở `cb95f5c`, bước 2 ở `a65895e`, bước 3 ở `3d9bc55`,
-bước 4 ở `493d601`, bước 5 ở `6c11cd8`. Bước 6 đã triển khai và test;
-chưa stage/commit.
+bước 4 ở `493d601`, bước 5 ở `6c11cd8`, bước 6 ở `b6e95f6`.
+Bước 7 đã triển khai và kiểm tra trên CPU; chưa stage/commit.
 Xem [hướng dẫn sử dụng](../scripts/rag/README.md).
+
+Bước 7 bổ sung `scripts/rag/4_serve_ravla.py` và `rag/policy.py`: loader RA rõ ràng,
+đọc architecture/objective/profile từ checkpoint, giữ original snapshot cho lookup,
+load train-only normalization, và dùng memory held-out có cùng identity. Profile
+frozen dùng cached pre-LLM prefixes sau khi kiểm tra prefix weights; full fine-tune
+validate raw source metadata và encode lại demo bằng actor. Task được chọn bằng
+explicit dataset/task metadata hoặc instruction khớp duy nhất sau chuẩn hóa case/
+whitespace. Requests dùng train memory cần query episode ID để loại cả episode.
+Output giữ API OpenPI `[horizon,7]`, có timing và debug retrieval tùy chọn;
+WebSocket protocol dùng server/client sẵn có, mỗi request có prefix cache riêng.
+
+Ngày 2026-12-28 trên CPU allocation **71774 / 4 CPU / 32 GiB RAM**, 18 tests mới
+pass cho cả hai profiles, held-out memory, preprocessing/output parity, source IDs,
+cache isolation và actual WebSocket round-trip + `/healthz`. Toàn bộ RAG regression:
+**147 pass, 6 manual skip**. Các tests dùng native patched tiny Gemma, LeRobot
+fixtures, retriever đã train và checkpoint script 3; chưa chạy checkpoint production
+cho serving hoặc rollout success-rate. Đã thêm manual real-checkpoint smoke để chạy
+khi có GPU. Reports: `data/rag/pi05_serving_cpu_71774/validation.json`.
 
 Bước 6 bổ sung `scripts/rag/3_train_ravla.py` và `rag/training.py`: nối toàn bộ
 data → frozen retrieval → memory → RA loss; profile `frozen_vlm` / `full_ft`,

@@ -33,6 +33,10 @@ from openpi.training import config
 
 @pytest.fixture
 def prepared(rag_data, tmp_path, monkeypatch):
+    return make_training_fixture(rag_data, tmp_path, monkeypatch)
+
+
+def make_training_fixture(rag_data, tmp_path, monkeypatch):
     """Real tiny patched two-expert model, trained retriever, LeRobot data/memory."""
     policy = make_tiny_policy(monkeypatch)
     model_config = policy.config
