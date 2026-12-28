@@ -692,13 +692,31 @@ OPENPI_RAG_RETRIEVER_CHECKPOINT="$PWD/checkpoints/rag/retriever/gos_to_long" \
 
 ## Stage 3: train the RA policy
 
-The script follows the original RA-VLA stage-3 recipe: AdamW, learning rate
-`2e-4`, weight decay `1e-5`, gradient clipping `1.0`, cosine schedule, three
-epochs, margin `0.01`, and adherence weight `0.1`. The default microbatch is 2
-with 16 accumulation steps, giving effective batch **32** on a single device.
-`--batch-size` counts queries per microbatch; each query also uses relevant and
-irrelevant demo contexts. Change these two batch flags together to fit VRAM.
-Training is eager and uses the native model's gradient checkpointing.
+The trainer inherits optimizer and learning-rate settings directly from the
+selected OpenPI SFT config (`--config-name pi05_libero` by default), while keeping
+the RA objective and an **epoch-based** data budget. For `pi05_libero`, this means:
+
+| Setting | Inherited value |
+| --- | --- |
+| Peak/end LR | `5e-5` / `5e-5` |
+| Warmup / schedule decay steps | `10000` / `1000000` |
+| AdamW betas / epsilon | `(0.9, 0.95)` / `1e-8` |
+| Weight decay / global gradient clipping | `1e-10` / `1.0` |
+| Seed | `42` |
+
+The LR warms up from `peak_lr / (warmup_steps + 1)`, then stays constant for this
+config because peak and end values are equal. The full OpenPI cosine formula is
+retained for configs with unequal endpoints; it is not rescaled to the RA run's
+epoch budget. EMA stays disabled, matching the upstream **PyTorch** SFT trainer;
+the source config's JAX EMA value `0.999` is recorded but is not silently applied.
+
+Intentional run choices are `--num-epochs 3` (use 4 for four passes), a hardware
+microbatch, and optional gradient accumulation. Default microbatch is 16 and
+accumulation is **1**; there is no fixed effective-batch-32 requirement and the
+source config's batch 256 / 30000-step budget is not imported. `--batch-size`
+counts query observations; each query also uses relevant and irrelevant demos.
+Training defaults to `full_ft`, is eager, and uses native gradient checkpointing.
+Margin `0.01` and adherence weight `0.1` remain RA-specific settings.
 
 ```bash
 RAVLA_DATASETS=/mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA/ra-vla-official-assets/ravla_code/ravla_code_no_model/datasets
@@ -706,23 +724,30 @@ JAX_PLATFORMS=cpu .venv-ravla/bin/python scripts/rag/3_train_ravla.py \
   --retriever-path checkpoints/rag/retriever/gos_to_long \
   --memory-path data/rag/gos_to_long/train \
   --pretrained-model-path checkpoints/pi05_base_pytorch \
-  --vla-path checkpoints/rag/vla/gos_to_long_frozen \
+  --vla-path checkpoints/rag/vla/gos_to_long_sft_fullft \
   --dataset-ids ravla/libero_spatial ravla/libero_object ravla/libero_goal \
   --dataset-paths "$RAVLA_DATASETS/libero_spatial" "$RAVLA_DATASETS/libero_object" "$RAVLA_DATASETS/libero_goal" \
-  --profile frozen_vlm \
-  --batch-size 2 --gradient-accumulation 16 \
-  --num-epochs 3 --num-workers 2
+  --profile full_ft \
+  --batch-size 16 --gradient-accumulation 1 \
+  --num-epochs 3 --num-workers 2 \
+  --gpu-memory-limit-gib 58 \
+  --save-interval 10000
 ```
 
 Use an allocated GPU for real training. This command runs the complete recipe;
-the implementation smoke tests use only a few updates.
+the implementation smoke tests use only a few updates. Adjust the microbatch to
+the measured GPU budget. Each full-FT checkpoint is about 20 GiB and this trainer
+keeps all saved steps; the example saves every 10000 updates to limit disk usage.
+The allocator cap leaves additional space for CUDA context/workspaces; it is not
+an exact reservation of the process's entire GPU footprint. It can be changed on
+resume without changing the optimization recipe.
 
 Two explicit profiles apply PyTorch `requires_grad` settings:
 
 | Profile | Policy parameters | Demo observations |
 | --- | --- | --- |
-| `frozen_vlm` (default) | Freeze the complete PaliGemma VLM, including SigLIP, projector, text embeddings and language layers; train the action expert, native action/time projections and new demo modules | Use the fixed cached pre-LLM prefixes |
-| `full_ft` | Fine-tune the policy backbone and action/demo modules | Resolve raw episode/frame references and encode through the current policy, retaining gradients |
+| `frozen_vlm` | Freeze the complete PaliGemma VLM, including SigLIP, projector, text embeddings and language layers; train the action expert, native action/time projections and new demo modules | Use the fixed cached pre-LLM prefixes |
+| `full_ft` (default) | Fine-tune the policy backbone and action/demo modules | Resolve raw episode/frame references and encode through the current policy, retaining gradients |
 
 Both profiles use a separate **fixed base encoder and frozen retriever** for
 lookup. On resume this encoder is copied from the original base checkpoint
@@ -735,14 +760,32 @@ A corpus containing only one task needs distinct in-batch contexts for adherence
 Positive lookup excludes every frame of the query episode.
 
 Epochs shuffle all train frames and drop the last incomplete effective batch.
-For this split, the default is `3 * floor(171996 / 32) = 16122` optimizer steps.
+The budget is `num_epochs * floor(num_train_frames / (batch_size * accumulation))`.
+For this split, batch 16 / accumulation 1 / three epochs gives **32247** updates;
+changing the microbatch changes the update count while retaining three data passes.
 Set `--num-steps N` to override the epoch budget. `--stop-after-steps N` stops at
-absolute step N **while keeping the original planned budget/cosine schedule**;
+absolute step N **while keeping the original planned budget/SFT schedule**;
 it is useful for a short run followed by resume. For example, pass
 `--num-steps 100 --stop-after-steps 2` initially, then use the same arguments with
 `--resume` and omit `--stop-after-steps` to continue to step 100. The batch size,
 accumulation, planned steps, profile, objective, seed and source identities must
-match. Worker count and print/save intervals may change.
+match. Optimizer betas/epsilon and the complete resolved schedule are also checked.
+Worker count and print/save intervals may change. The trainer logs fractional epoch
+progress alongside optimizer steps.
+
+`--learning-rate`, `--weight-decay`, `--max-norm`, `--warmup-steps` and `--seed`
+default to inheritance, and can be overridden explicitly. A peak-LR override
+scales the end LR by the same factor to preserve the SFT endpoint ratio. Warmup is
+never silently shortened: a run ending before warmup finishes emits a warning.
+With short test budgets, `--warmup-steps` can be overridden deliberately; normal
+epoch runs keep the SFT value. Remove old explicit `--learning-rate 2e-4` flags
+when selecting the new defaults.
+
+Resolved arguments are saved in `training_config.json`; `optimization_config.json`
+records the exact inherited optimizer/schedule and the source SFT batch/step/EMA
+values. The resolved recipe is embedded in every checkpoint's resume contract.
+Checkpoints from the earlier RA-VLA-style recipe remain usable for serving, but
+cannot be resumed with these different optimization settings.
 
 Every optimizer step appends `metrics.jsonl` with total/MSE/margin losses, learning
 rate, gradient norm, timing, query IDs and both demo IDs. INFO output prints the
@@ -795,7 +838,7 @@ and real LIBERO data:
 | `full_ft` | 1 update, including live positive/negative demo encoding | 1 / 1 | 33.99 GiB |
 
 These numbers include the fixed retrieval encoder and both adherence branches.
-They do not measure the default effective-batch-32 recipe or task success.
+They do not measure a full epoch recipe or task success.
 Both runs have finite loss/gradients, active adherence margins with the default
 `0.01` margin, changed action/demo weights and unchanged retrieval components.
 An audit of saved tensors confirms all 603 VLM tensors stay identical to base in
@@ -806,6 +849,40 @@ Reports and logs are at `data/rag/pi05_training_smoke_71656/`; smoke checkpoints
 are at `checkpoints/rag/vla/gos_to_long_smoke_{frozen,full}_71656/`.
 Full-fine-tune resume exactness was tested on the deterministic CPU fixture;
 the real GPU resume smoke uses the frozen profile.
+
+### SFT-recipe update and GPU batch selection
+
+The subsequent SFT alignment adds 10 training checks (25 trainer tests total),
+including LR parity with the actual OpenPI/Optax schedule, inherited AdamW
+settings, 3/4-epoch budgets, schedule/optimizer mismatch rejection and the GPU
+allocator cap. Full regression: **157 passed / 6 manual tests skipped**.
+The final batch-default/CLI/memory-limit checks were also rerun after selecting 16.
+
+Real `full_ft` probes in allocation 71767 (H100 80 GB, 8 CPUs, 64 GiB RAM) used
+the unchanged SFT warmup, original base, 750-step retriever, full train memory,
+four optimizer updates and accumulation 1. Each last update deliberately used
+independent other-task negative demos for the entire microbatch, exercising the
+higher-memory path normally needed by single-task microbatches.
+
+| Microbatch | Peak allocated | Peak reserved | NVIDIA process peak | Approx. queries/s |
+| --- | --- | --- | --- | --- |
+| 2 | 33.99 GiB | 34.25 GiB | Not sampled | 1.67 |
+| 4 | 33.99 GiB | 35.18 GiB | 35.93 GiB | 2.38 |
+| 8 | 34.01 GiB | 37.46 GiB | 38.21 GiB | 2.54 |
+| **16** | **39.31 GiB** | **45.35 GiB** | **46.09 GiB** | **2.93** |
+
+Batch **16** was selected by the user to leave room for evaluation; the batch-24
+probe was cancelled before its training updates. The allocator was capped at
+58 GiB throughout. Throughput is from two post-initialization normal updates per
+probe, excluding checkpoint writing and the final stress update; it is a short
+measurement rather than a long-run throughput guarantee. These four warmup updates
+do not test convergence, peak-LR stability or LIBERO success rate.
+
+Reports/logs: `data/rag/pi05_sft_probe_71767/validation.json`. Probe checkpoints
+are named `checkpoints/rag/vla/gos_to_long_sft_probe_b{2,4,8,16}_71767/` and are
+for pipeline/performance checks. Start the actual experiment in a fresh output
+directory using the command above. With batch 16, three epochs give **32247**
+updates; `--num-epochs 4` gives **42996**, keeping the same SFT LR schedule.
 
 ## Stage 4: serve an RA checkpoint
 
@@ -822,7 +899,7 @@ checkpoint has been saved:
 ```bash
 cd /mnt/data/vhoangth2/repos/openpi
 JAX_PLATFORMS=cpu .venv-ravla/bin/python scripts/rag/4_serve_ravla.py \
-  --checkpoint-path checkpoints/rag/vla/gos_to_long_fullft \
+  --checkpoint-path checkpoints/rag/vla/gos_to_long_sft_fullft \
   --pretrained-model-path checkpoints/pi05_base_pytorch \
   --retriever-path checkpoints/rag/retriever/gos_to_long \
   --memory-path data/rag/gos_to_long/evaluation \

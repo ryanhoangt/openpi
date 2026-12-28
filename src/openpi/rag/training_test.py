@@ -26,9 +26,13 @@ from openpi.rag.retriever_training import train_retriever
 from openpi.rag.training import ArgsConfig
 from openpi.rag.training import RawDemoResolver
 from openpi.rag.training import TrainingBatchSampler
+from openpi.rag.training import configure_gpu_memory
+from openpi.rag.training import resolve_sft_recipe
 from openpi.rag.training import run_training
+from openpi.rag.training import sft_learning_rate
 from openpi.rag.training import training_negative_context
 from openpi.training import config
+from openpi.training import optimizer as optimizer_config
 
 
 @pytest.fixture
@@ -41,7 +45,14 @@ def make_training_fixture(rag_data, tmp_path, monkeypatch):
     policy = make_tiny_policy(monkeypatch)
     model_config = policy.config
     policy.paligemma_with_expert.to_bfloat16_for_selected_params(model_config.dtype)
-    monkeypatch.setattr(config, "get_config", lambda name: SimpleNamespace(model=model_config))
+    source_config = dataclasses.replace(
+        config.get_config("pi05_libero"),
+        model=model_config,
+        lr_schedule=optimizer_config.CosineDecaySchedule(
+            warmup_steps=1, peak_lr=5e-5, decay_steps=1_000_000, decay_lr=5e-5
+        ),
+    )
+    monkeypatch.setattr(config, "get_config", lambda name: source_config)
     base = tmp_path / "base"
     base.mkdir()
     safetensors.torch.save_model(policy, base / "model.safetensors")
@@ -129,6 +140,7 @@ def make_training_fixture(rag_data, tmp_path, monkeypatch):
             dataset_paths=(rag_data.root,),
             pretrained_model_path=base,
             device="cpu",
+            profile="frozen_vlm",
             batch_size=1,
             gradient_accumulation=2,
             num_steps=4,
@@ -378,3 +390,117 @@ def test_script3_flags(tmp_path):
     assert args.profile == "full_ft"
     assert args.batch_size * args.gradient_accumulation == 4
     assert not args.objective.adherence
+
+
+def test_sft_defaults_and_explicit_overrides_are_resolved(tmp_path):
+    args = ArgsConfig(
+        retriever_path=tmp_path,
+        memory_path=tmp_path,
+        vla_path=tmp_path,
+        dataset_ids=("test",),
+        dataset_paths=(tmp_path,),
+    )
+    resolved, recipe = resolve_sft_recipe(args)
+    assert args.learning_rate is None
+    assert resolved.profile == "full_ft"
+    assert resolved.batch_size == 16
+    assert resolved.gradient_accumulation == 1
+    assert resolved.num_epochs == 3
+    assert resolved.num_steps is None
+    assert resolved.learning_rate == recipe["lr_schedule"]["decay_lr"] == 5e-5
+    assert resolved.warmup_steps == 10_000
+    assert resolved.weight_decay == 1e-10
+    assert resolved.max_norm == 1.0
+    assert resolved.seed == config.get_config("pi05_libero").seed
+    assert recipe["optimizer"]["b2"] == 0.95
+    assert not recipe["ema_enabled"]
+    assert recipe["source_ema_decay"] == 0.999
+    changed, override = resolve_sft_recipe(
+        dataclasses.replace(args, learning_rate=1e-5, weight_decay=0, max_norm=0.5, warmup_steps=100, seed=9)
+    )
+    assert changed.learning_rate == override["lr_schedule"]["decay_lr"] == 1e-5
+    assert changed.warmup_steps == 100
+    assert changed.seed == 9
+    assert changed.weight_decay == 0
+    assert changed.max_norm == 0.5
+
+
+@pytest.mark.parametrize(
+    ("warmup", "peak", "end", "decay"), [(10_000, 5e-5, 5e-5, 1_000_000), (3, 2e-4, 2e-6, 11), (0, 1e-4, 0, 20)]
+)
+def test_learning_rate_matches_openpi_optax_schedule(warmup, peak, end, decay):
+    source = optimizer_config.CosineDecaySchedule(warmup_steps=warmup, peak_lr=peak, decay_steps=decay, decay_lr=end)
+    schedule = dataclasses.asdict(source)
+    oracle = source.create()
+    steps = sorted({0, 1, max(0, warmup - 1), warmup, warmup + 1, decay - 1, decay, decay + 10})
+    np.testing.assert_allclose(
+        [sft_learning_rate(step, schedule) for step in steps],
+        [float(oracle(step)) for step in steps],
+        rtol=2e-5,
+        atol=1e-11,
+    )
+
+
+def test_optimizer_and_saved_schedule_follow_sft_config(prepared):
+    result = run_training(prepared.args)
+    records = _metrics(prepared.args)
+    np.testing.assert_allclose([record["learning_rate"] for record in records], [2.5e-5, 5e-5, 5e-5, 5e-5])
+    state = torch.load(_latest(prepared.args) / "training_state.pt", weights_only=False, map_location="cpu")
+    group = state["optimizer"]["param_groups"][0]
+    assert group["betas"] == (0.9, 0.95)
+    assert group["eps"] == 1e-8
+    assert group["weight_decay"] == 1e-10
+    assert state["scheduler"]["last_epoch"] == 4
+    metadata = json.loads((_latest(prepared.args) / "checkpoint.json").read_text())
+    assert metadata["contract"]["optimization"] == result["optimization"]
+    assert result["optimization"]["lr_schedule"]["decay_steps"] == 1_000_000
+
+
+@pytest.mark.parametrize("epochs", [3, 4])
+def test_epoch_budget_is_independent_of_sft_step_budget(prepared, epochs):
+    args = dataclasses.replace(
+        prepared.args, num_steps=None, num_epochs=epochs, batch_size=2, gradient_accumulation=1, stop_after_steps=11
+    )
+    result = run_training(args)
+    assert result["planned_steps"] == epochs * 10
+    assert result["steps_per_epoch"] == 10
+    assert result["epochs_completed"] == 1.1
+    assert not result["completed"]
+    records = _metrics(args)
+    queries = [json.dumps(query, sort_keys=True) for record in records[:10] for query in record["queries"]]
+    assert len(queries) == len(set(queries)) == 20
+    assert records[9]["epoch"] == 1.0
+    assert records[10]["epoch"] == 1.1
+
+
+@pytest.mark.parametrize("change", ["beta", "warmup"])
+def test_changed_sft_source_cannot_silently_resume(prepared, monkeypatch, change):
+    args = dataclasses.replace(prepared.args, stop_after_steps=2)
+    run_training(args)
+    count = len(prepared.policies)
+    source = config.get_config(args.config_name)
+    if change == "beta":
+        source = dataclasses.replace(source, optimizer=dataclasses.replace(source.optimizer, b2=0.98))
+    else:
+        source = dataclasses.replace(source, lr_schedule=dataclasses.replace(source.lr_schedule, warmup_steps=2))
+    monkeypatch.setattr(config, "get_config", lambda name: source)
+    with pytest.raises(ValueError, match="contract mismatch"):
+        run_training(dataclasses.replace(args, resume=True, stop_after_steps=None))
+    assert len(prepared.policies) == count
+
+
+def test_gpu_memory_limit_is_per_process_and_not_applied_on_cpu(monkeypatch):
+    calls = []
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(total_memory=80 * 2**30))
+    monkeypatch.setattr(
+        torch.cuda, "set_per_process_memory_fraction", lambda fraction, device: calls.append((fraction, device))
+    )
+    configure_gpu_memory(torch.device("cuda:0"), 58)
+    assert calls == [(58 / 80, torch.device("cuda:0"))]
+    configure_gpu_memory(torch.device("cpu"), 58)
+    assert len(calls) == 1
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    configure_gpu_memory(torch.device("cuda"), 58)
+    assert calls[-1] == (58 / 80, torch.device("cuda:1"))
+    with pytest.raises(ValueError, match="total memory"):
+        configure_gpu_memory(torch.device("cuda:0"), 81)

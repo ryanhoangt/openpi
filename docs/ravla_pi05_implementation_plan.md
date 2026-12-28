@@ -1,9 +1,30 @@
 # Kế hoạch triển khai RA-VLA trên π₀.₅ / LIBERO
 
 Trạng thái: bước 1 đã commit ở `cb95f5c`, bước 2 ở `a65895e`, bước 3 ở `3d9bc55`,
-bước 4 ở `493d601`, bước 5 ở `6c11cd8`, bước 6 ở `b6e95f6`.
-Bước 7 đã triển khai và kiểm tra trên CPU; chưa stage/commit.
+bước 4 ở `493d601`, bước 5 ở `6c11cd8`, bước 6 ở `b6e95f6`, bước 7 ở `2292cad`.
+Đã bổ sung recipe tối ưu kế thừa SFT LIBERO và chốt microbatch 16 sau GPU probes;
+phần bổ sung này chưa stage/commit.
 Xem [hướng dẫn sử dụng](../scripts/rag/README.md).
+
+Trainer RA hiện lấy trực tiếp optimizer và LR schedule từ `pi05_libero`: peak/end
+`5e-5`, warmup `10000`, decay steps `1000000`, AdamW betas `(0.9,0.95)`, epsilon
+`1e-8`, weight decay `1e-10`, clipping `1.0`, seed `42`. Không tách LR groups;
+EMA tắt theo giới hạn của trainer PyTorch gốc. Budget vẫn là `num_epochs` (default 3,
+có thể chọn 4), không lấy 30000 steps của SFT. Microbatch chọn theo phần cứng;
+default microbatch 16 / accumulation 1. Giữ optional step override và save/resume ở optimizer boundary;
+recipe đầy đủ được lưu trong resume contract. Thêm allocator limit tùy chọn để
+chừa VRAM cho eval (`--gpu-memory-limit-gib 58` trên H100 80 GB).
+
+CPU checks bổ sung đối chiếu LR với Optax/OpenPI, optimizer inheritance, budget
+3/4 epochs, resume exactness và mismatch schedule/betas. Regression mới nhất:
+**157 pass / 6 manual skip**. GPU batch probes dùng session 71767 và cố ý thêm
+một update với external negatives cho toàn microbatch để stress live-demo encoding.
+Artifacts tại `data/rag/pi05_sft_probe_71767/`.
+Batch 16 pass 4 optimizer updates, peak NVIDIA khoảng **46.09 GiB** (gồm lượt
+external-negative stress), throughput khoảng **2.93 query/s** trong probe ngắn.
+Theo lựa chọn của người dùng, dừng probe batch 24 và giữ allocation 71767.
+Ba epochs với batch 16 / accumulation 1 tương ứng **32247 updates**, bốn epochs
+là **42996 updates**; warmup vẫn giữ nguyên 10000 steps từ SFT.
 
 Bước 7 bổ sung `scripts/rag/4_serve_ravla.py` và `rag/policy.py`: loader RA rõ ràng,
 đọc architecture/objective/profile từ checkpoint, giữ original snapshot cho lookup,

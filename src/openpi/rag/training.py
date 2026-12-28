@@ -48,6 +48,7 @@ from openpi.rag.ravla import DemoPrefixConfig
 from openpi.rag.ravla import RAPi05
 from openpi.rag.retriever import ActionAwareRetriever
 from openpi.training import config
+from openpi.training import optimizer as optimizer_config
 
 logger = logging.getLogger(__name__)
 
@@ -61,21 +62,25 @@ class ArgsConfig:
     dataset_paths: tuple[pathlib.Path, ...]
     pretrained_model_path: pathlib.Path = pathlib.Path("checkpoints/pi05_base_pytorch")
     config_name: str = "pi05_libero"
-    profile: Literal["frozen_vlm", "full_ft"] = "frozen_vlm"
+    profile: Literal["frozen_vlm", "full_ft"] = "full_ft"
     objective: RAObjectiveConfig = dataclasses.field(default_factory=RAObjectiveConfig)
     k: int = 1
-    batch_size: int = 2
-    gradient_accumulation: int = 16
+    batch_size: int = 16
+    gradient_accumulation: int = 1
     num_epochs: int = 3
     num_steps: int | None = None
-    learning_rate: float = 2e-4
-    weight_decay: float = 1e-5
-    max_norm: float = 1.0
-    seed: int = 0
+    # None inherits the selected OpenPI SFT config, rather than an RA-VLA default.
+    learning_rate: float | None = None
+    weight_decay: float | None = None
+    max_norm: float | None = None
+    warmup_steps: int | None = None
+    seed: int | None = None
     num_workers: int = 2
     save_interval: int = 1000
     print_interval: int = 20
     device: str = "auto"
+    # Limit PyTorch's caching allocator; CUDA context/workspaces need extra headroom.
+    gpu_memory_limit_gib: float | None = None
     resume: bool = False
     # Stop at this absolute optimizer step without changing the planned schedule.
     stop_after_steps: int | None = None
@@ -96,10 +101,83 @@ class ArgsConfig:
             raise ValueError("Invalid training profile or counts")
         if any(value is not None and value < 1 for value in (self.num_steps, self.stop_after_steps)):
             raise ValueError("Step limits must be positive")
-        if not all(math.isfinite(value) and value > 0 for value in (self.learning_rate, self.max_norm)):
+        if not all(
+            value is None or (math.isfinite(value) and value > 0) for value in (self.learning_rate, self.max_norm)
+        ):
             raise ValueError("learning_rate and max_norm must be finite and positive")
-        if not math.isfinite(self.weight_decay) or self.weight_decay < 0:
+        if self.weight_decay is not None and (not math.isfinite(self.weight_decay) or self.weight_decay < 0):
             raise ValueError("weight_decay must be finite and nonnegative")
+        if self.warmup_steps is not None and self.warmup_steps < 0:
+            raise ValueError("warmup_steps must be nonnegative")
+        if self.gpu_memory_limit_gib is not None and (
+            not math.isfinite(self.gpu_memory_limit_gib) or self.gpu_memory_limit_gib <= 0
+        ):
+            raise ValueError("gpu_memory_limit_gib must be finite and positive")
+
+
+def resolve_sft_recipe(args: ArgsConfig) -> tuple[ArgsConfig, dict]:
+    """Inherit SFT optimization; epochs and the hardware batch remain RA run choices.
+
+    Explicit legacy CLI overrides remain supported. A peak-LR override preserves
+    the source schedule's end/peak ratio. Warmup is never silently shortened.
+    EMA follows upstream PyTorch's unsupported/disabled behavior, not JAX's EMA.
+    """
+    source = config.get_config(args.config_name)
+    if not isinstance(source.optimizer, optimizer_config.AdamW) or not isinstance(
+        source.lr_schedule, optimizer_config.CosineDecaySchedule
+    ):
+        raise ValueError("RA training currently supports OpenPI AdamW and CosineDecaySchedule configs")
+    schedule, optimizer = source.lr_schedule, source.optimizer
+    peak = schedule.peak_lr if args.learning_rate is None else args.learning_rate
+    if (
+        schedule.peak_lr <= 0
+        or schedule.decay_lr < 0
+        or schedule.warmup_steps < 0
+        or schedule.decay_steps <= schedule.warmup_steps
+    ):
+        raise ValueError("Invalid SFT learning-rate schedule")
+    resolved_schedule = dataclasses.replace(
+        schedule,
+        peak_lr=peak,
+        decay_lr=schedule.decay_lr * (peak / schedule.peak_lr),
+        warmup_steps=schedule.warmup_steps if args.warmup_steps is None else args.warmup_steps,
+    )
+    if resolved_schedule.warmup_steps >= resolved_schedule.decay_steps:
+        raise ValueError("Warmup must be shorter than the SFT schedule decay_steps")
+    resolved_optimizer = dataclasses.replace(
+        optimizer,
+        weight_decay=optimizer.weight_decay if args.weight_decay is None else args.weight_decay,
+        clip_gradient_norm=optimizer.clip_gradient_norm if args.max_norm is None else args.max_norm,
+    )
+    resolved_args = dataclasses.replace(
+        args,
+        learning_rate=peak,
+        weight_decay=resolved_optimizer.weight_decay,
+        max_norm=resolved_optimizer.clip_gradient_norm,
+        warmup_steps=resolved_schedule.warmup_steps,
+        seed=source.seed if args.seed is None else args.seed,
+    )
+    recipe = {
+        "name": "openpi_sft",
+        "source_config": args.config_name,
+        "optimizer": {"name": "AdamW", **dataclasses.asdict(resolved_optimizer)},
+        "lr_schedule": {"name": "CosineDecaySchedule", **dataclasses.asdict(resolved_schedule)},
+        "ema_enabled": False,
+        "source_ema_decay": source.ema_decay,
+        "source_global_batch_size": source.batch_size,
+        "source_num_train_steps": source.num_train_steps,
+    }
+    return resolved_args, recipe
+
+
+def sft_learning_rate(step: int, schedule: dict) -> float:
+    """Same warmup/cosine formula and step-zero convention as train_pytorch.py."""
+    warmup, peak = schedule["warmup_steps"], schedule["peak_lr"]
+    if step < warmup:
+        initial = peak / (warmup + 1)
+        return initial + (peak - initial) * step / warmup
+    progress = min(1.0, max(0.0, (step - warmup) / (schedule["decay_steps"] - warmup)))
+    return schedule["decay_lr"] + (peak - schedule["decay_lr"]) * 0.5 * (1 + math.cos(math.pi * progress))
 
 
 class TrainingBatchSampler:
@@ -113,6 +191,7 @@ class TrainingBatchSampler:
     def __init__(self, size: int, args: ArgsConfig, start_step: int, end_step: int):
         self.size, self.args = size, args
         self.start_step, self.end_step = start_step, end_step
+        self.seed = args.seed if args.seed is not None else config.get_config(args.config_name).seed
         self.steps_per_epoch = size // (args.batch_size * args.gradient_accumulation)
         if self.steps_per_epoch < 1:
             raise ValueError("Dataset must contain at least one full effective batch")
@@ -123,7 +202,7 @@ class TrainingBatchSampler:
             current_epoch, offset = divmod(step, self.steps_per_epoch)
             if current_epoch != epoch:
                 epoch = current_epoch
-                generator = torch.Generator().manual_seed(self.args.seed + epoch)
+                generator = torch.Generator().manual_seed(self.seed + epoch)
                 indices = torch.randperm(self.size, generator=generator).tolist()
             start = offset * self.args.batch_size * self.args.gradient_accumulation
             for micro in range(self.args.gradient_accumulation):
@@ -314,7 +393,17 @@ def _device(name):
     return device
 
 
-def _prepare(args):
+def configure_gpu_memory(device: torch.device, limit_gib: float | None):
+    if device.type == "cuda" and limit_gib is not None:
+        device = torch.device("cuda", torch.cuda.current_device() if device.index is None else device.index)
+        total = torch.cuda.get_device_properties(device).total_memory
+        if limit_gib * 2**30 > total:
+            raise ValueError("gpu_memory_limit_gib exceeds this GPU's total memory")
+        torch.cuda.set_per_process_memory_fraction(limit_gib * 2**30 / total, device)
+        logger.info("PyTorch GPU allocator capped at %.2f GiB; non-allocator CUDA memory is additional", limit_gib)
+
+
+def _prepare(args, recipe):
     """Validate provenance/data before allocating the policy or optimizer."""
     required = ("completed.json", "metadata.json", "config.json", "model.safetensors", "norm_stats.json", "split.json")
     if missing := [name for name in required if not (args.retriever_path / name).is_file()]:
@@ -446,6 +535,7 @@ def _prepare(args):
         "learning_rate": args.learning_rate,
         "weight_decay": args.weight_decay,
         "max_norm": args.max_norm,
+        "optimization": recipe,
         "device_type": _device(args.device).type,
     }
     # JSON canonicalization also turns tuples into lists, matching saved metadata.
@@ -481,11 +571,14 @@ def _resume_metrics(path: pathlib.Path, step: int):
 
 
 def run_training(args: ArgsConfig) -> dict:
+    args, recipe = resolve_sft_recipe(args)
+    device = _device(args.device)
+    configure_gpu_memory(device, args.gpu_memory_limit_gib)
     args.vla_path.parent.mkdir(parents=True, exist_ok=True)
     # Keep the lock outside the run directory, which must initially be empty.
     with FileLock(str(args.vla_path) + ".lock", timeout=0):
         resume_path = _resume_path(args)
-        datasets, retriever, memory, model_config, contract = _prepare(args)
+        datasets, retriever, memory, model_config, contract = _prepare(args, recipe)
         resume_step = load_checkpoint(resume_path, contract=contract) if resume_path else 0
         total = contract["total_steps"]
         end_step = min(total, args.stop_after_steps or total)
@@ -494,7 +587,6 @@ def run_training(args: ArgsConfig) -> dict:
         random.seed(args.seed)
         np.random.seed(args.seed)
         torch.manual_seed(args.seed)
-        device = _device(args.device)
         logger.info("Loading base policy and independent retrieval encoder on %s", device)
         policy = PI0Pytorch(model_config)
         safetensors.torch.load_model(policy, args.pretrained_model_path / "model.safetensors")
@@ -508,8 +600,18 @@ def run_training(args: ArgsConfig) -> dict:
         if args.profile == "frozen_vlm":
             paligemma.requires_grad_(requires_grad=False).eval()
         parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
-        optimizer = torch.optim.AdamW(parameters, lr=args.learning_rate, weight_decay=args.weight_decay)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, total)
+        optimizer_settings = recipe["optimizer"]
+        optimizer = torch.optim.AdamW(
+            parameters,
+            lr=args.learning_rate,
+            weight_decay=args.weight_decay,
+            betas=(optimizer_settings["b1"], optimizer_settings["b2"]),
+            eps=optimizer_settings["eps"],
+        )
+        schedule = recipe["lr_schedule"]
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lr_lambda=lambda step: sft_learning_rate(step, schedule) / args.learning_rate
+        )
         rng = random.Random(args.seed)
         dataset = ConcatDataset(datasets)
         sampler = TrainingBatchSampler(len(dataset), args, resume_step, end_step)
@@ -534,6 +636,7 @@ def run_training(args: ArgsConfig) -> dict:
         args.vla_path.mkdir(parents=True, exist_ok=True)
         _json(args.vla_path / "training_config.json", dataclasses.asdict(args))
         _json(args.vla_path / "metadata.json", contract)
+        _json(args.vla_path / "optimization_config.json", recipe)
         metrics_path = args.vla_path / "metrics.jsonl"
         if resume_path and metrics_path.exists():
             # Discard logs for uncheckpointed updates after an interrupted run.
@@ -559,6 +662,23 @@ def run_training(args: ArgsConfig) -> dict:
             end_step,
             total,
         )
+        logger.info(
+            "SFT %s: peak_lr=%.3g end_lr=%.3g warmup=%d decay_steps=%d AdamW betas=%s eps=%.3g wd=%.3g; EMA disabled (upstream PyTorch)",
+            args.config_name,
+            args.learning_rate,
+            schedule["decay_lr"],
+            args.warmup_steps,
+            schedule["decay_steps"],
+            optimizer.defaults["betas"],
+            optimizer.defaults["eps"],
+            args.weight_decay,
+        )
+        if total <= args.warmup_steps:
+            logger.warning(
+                "Planned %d steps finish during SFT warmup (%d); use an explicit --warmup-steps override if intended",
+                total,
+                args.warmup_steps,
+            )
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         optimizer.zero_grad(set_to_none=True)
@@ -619,6 +739,7 @@ def run_training(args: ArgsConfig) -> dict:
                 optimizer.zero_grad(set_to_none=True)
                 record = {
                     "step": step,
+                    "epoch": step / sampler.steps_per_epoch,
                     **values,
                     "learning_rate": learning_rate,
                     "grad_norm": float(grad_norm),
@@ -653,6 +774,9 @@ def run_training(args: ArgsConfig) -> dict:
             "profile": args.profile,
             "trainable_parameters": trainable,
             "effective_batch_size": args.batch_size * args.gradient_accumulation,
+            "steps_per_epoch": sampler.steps_per_epoch,
+            "epochs_completed": end_step / sampler.steps_per_epoch,
+            "optimization": recipe,
             "policy_vlm_had_gradients": vlm_had_gradients,
             "retrieval_has_gradients": any(p.grad is not None for m in (encoder, retriever) for p in m.parameters()),
             "live_demo_encoded_frames": resolver.encoded_frames,
@@ -661,6 +785,8 @@ def run_training(args: ArgsConfig) -> dict:
             },
             "device": str(device),
             "cuda_peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0,
+            "cuda_peak_reserved_gib": torch.cuda.max_memory_reserved(device) / 2**30 if device.type == "cuda" else 0,
+            "gpu_memory_limit_gib": args.gpu_memory_limit_gib,
         }
         _json(args.vla_path / "progress.json", summary)
         if summary["completed"]:
