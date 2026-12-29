@@ -306,6 +306,23 @@ class DemonstrationMemory:
         k: int = 1,
         exclude_episodes: Sequence[EpisodeRef | None] | None = None,
     ) -> DemoContextBatch:
+        selections = self.rank(queries, tasks, k=k, exclude_episodes=exclude_episodes)
+        return self._gather_context(selections).to(queries.device)
+
+    @torch.no_grad()
+    def rank(
+        self,
+        queries: torch.Tensor,
+        tasks: Sequence[tuple[str, int]],
+        *,
+        k: int = 1,
+        exclude_episodes: Sequence[EpisodeRef | None] | None = None,
+    ) -> list[tuple[tuple[str, int], list[int], torch.Tensor]]:
+        """Return task-local indices and CPU scores without reading prefix/action rows.
+
+        Both policy retrieval and offline diagnostics use this exact stable ranking
+        and episode-exclusion path. Diagnostic K is independent of actor capacity.
+        """
         if (
             queries.ndim != 2
             or queries.shape != (len(tasks), self.identity.key_dim)
@@ -340,7 +357,7 @@ class DemonstrationMemory:
             order = torch.argsort(similarity, descending=True, stable=True)[:k]
             indices = candidates[order].tolist()
             selections.append((task, indices, similarity[order]))
-        return self._gather_context(selections).to(queries.device)
+        return selections
 
     @property
     def task_keys(self) -> tuple[tuple[str, int], ...]:

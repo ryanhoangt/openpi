@@ -9,6 +9,10 @@ The `RAPi05` model unit adds demo-prefix conditioning to the native policy.
 protocol. The next unit will add held-out LIBERO rollouts and evaluation.
 See the [implementation plan](../../docs/ravla_pi05_implementation_plan.md).
 
+The [dataset retrieval explorer](RETRIEVAL_VIEWER.md) adapts RA-VLA's offline
+visualizer: `precompute_retrieval.py` exports query/top-K demo snapshots, then
+`retrieval_viewer.py` browses them on CPU with no model or simulator loaded.
+
 ## Environment
 
 Use a separate `.venv-ravla` with the repository's locked dependencies and its
