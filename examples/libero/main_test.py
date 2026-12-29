@@ -8,7 +8,10 @@ import pytest
 import tyro
 
 from examples.libero import main
+from examples.libero import retrieval_trace
 from examples.libero.eval_state_test import make_legacy
+from examples.libero.retrieval_trace_test import metadata as trace_metadata
+from examples.libero.retrieval_trace_test import response as trace_response
 
 
 @pytest.fixture
@@ -20,6 +23,8 @@ def runner(tmp_path, monkeypatch):
         failure=RuntimeError,
         invalid_actions=False,
         video_failure=False,
+        trace_factory=None,
+        step_interrupt=None,
         metadata={"checkpoint_path": "/test/checkpoint_10000", "step": 10000, "pid": 1},
         states={t: np.array([[t * 10], [t * 10 + 1]], dtype=np.float32) for t in (0, 1)},
     )
@@ -39,13 +44,16 @@ def runner(tmp_path, monkeypatch):
         def get_server_metadata(self):
             return harness.metadata
 
-        def infer(self, _):
+        def infer(self, request):
             if harness.current == harness.fail:
                 raise harness.failure("connection interrupted")
             chunk = np.zeros((5, 7), dtype=np.float32)
             if harness.invalid_actions:
                 chunk[0, 0] = np.nan
-            return {"actions": chunk}
+            result = {"actions": chunk}
+            if harness.trace_factory is not None:
+                result["retrieval_trace"] = harness.trace_factory(request, chunk)
+            return result
 
     class Environment:
         def __init__(self, task):
@@ -74,6 +82,8 @@ def runner(tmp_path, monkeypatch):
 
         def step(self, _):
             self.steps += 1
+            if harness.step_interrupt == (self.task, self.trial, self.steps):
+                raise KeyboardInterrupt("simulation interrupted")
             return self.observation(), 0, self.trial == 0 and self.steps >= 2, {}
 
         def close(self):
@@ -186,3 +196,118 @@ def test_unidentified_server_keeps_fresh_eval_usable_and_requires_id_for_resume(
     assert json.loads(runner.results.read_text())["summary"]["completed"] == 4
     with pytest.raises(ValueError, match="policy-id"):
         main.eval_libero(dataclasses.replace(runner.args, resume=True))
+
+
+@pytest.fixture
+def traced_runner(runner):
+    runner.metadata.update(trace_metadata())
+    runner.args = dataclasses.replace(
+        runner.args, retrieval_trace_dir=str(runner.results.parent / "traces"), replan_steps=3
+    )
+
+    def payload(request, actions):
+        value = trace_response(request["prompt"], task_id=runner.current[0] + 7)
+        value["actions"] = actions
+        return value["retrieval_trace"]
+
+    runner.trace_factory = payload
+    return runner
+
+
+def test_rollout_trace_references_and_early_termination(traced_runner):
+    runner = traced_runner
+    main.eval_libero(runner.args)
+    state = json.loads(runner.results.read_text())
+    for record in state["episodes"]:
+        ref = record["retrieval_trace"]
+        retrieval_trace.validate_reference(
+            ref,
+            run_id=state["run_id"],
+            task_id=record["task_id"],
+            trial_id=record["trial_id"],
+            success=record["success"],
+        )
+        with np.load(ref["path"], allow_pickle=False) as payload:
+            assert len(payload["executed_actions"]) == record["control_steps"]
+            np.testing.assert_array_equal(
+                payload["executed_actions"],
+                payload["predicted_actions"][payload["executed_query_indices"], payload["executed_chunk_indices"]],
+            )
+            if record["trial_id"] == 0:
+                assert payload["predicted_actions"].shape == (1, 5, 7)
+                assert payload["executed_actions"].shape == (1, 7)
+    assert state["summary"]["completed"] == 4
+
+
+def test_interrupted_trace_is_not_reused_on_resume(traced_runner):
+    runner = traced_runner
+    runner.step_interrupt = (0, 1, 3)
+    with pytest.raises(KeyboardInterrupt, match="simulation interrupted"):
+        main.eval_libero(runner.args)
+    state = json.loads(runner.results.read_text())
+    partial = next(r["retrieval_trace"] for r in state["episodes"] if r["status"] == "error")
+    assert partial["status"] == "interrupted"
+    assert partial["executed_steps"] == 1
+    assert state["summary"]["completed"] == 1
+    runner.step_interrupt = None
+    runner.visits.clear()
+    main.eval_libero(dataclasses.replace(runner.args, resume=True))
+    assert runner.visits == [(0, 1), (1, 0), (1, 1)]
+    state = json.loads(runner.results.read_text())
+    retry = next(r for r in state["episodes"] if (r["task_id"], r["trial_id"]) == (0, 1))
+    assert retry["retrieval_trace"]["path"] != partial["path"]
+    assert state["summary"]["completed"] == 4
+
+
+def test_enabling_trace_on_resume_does_not_rerun_old_completed_trials(traced_runner):
+    runner = traced_runner
+    capability = runner.metadata.pop("retrieval_trace")
+    runner.fail = (0, 1)
+    untraced = dataclasses.replace(runner.args, retrieval_trace_dir=None)
+    with pytest.raises(RuntimeError, match="connection interrupted"):
+        main.eval_libero(untraced)
+    runner.fail = None
+    runner.metadata["retrieval_trace"] = capability
+    runner.visits.clear()
+    main.eval_libero(dataclasses.replace(runner.args, resume=True))
+    assert runner.visits == [(0, 1), (1, 0), (1, 1)]
+    state = json.loads(runner.results.read_text())
+    assert sum("retrieval_trace" in r for r in state["episodes"]) == 3
+    assert state["summary"]["completed"] == 4
+
+
+@pytest.mark.parametrize("bad", ["corrupt_file", "changed_memory"])
+def test_completed_trace_corruption_or_changed_provenance_prevents_resume(traced_runner, bad):
+    runner = traced_runner
+    main.eval_libero(runner.args)
+    runner.visits.clear()
+    if bad == "corrupt_file":
+        record = json.loads(runner.results.read_text())["episodes"][0]
+        from pathlib import Path
+
+        path = Path(record["retrieval_trace"]["path"])
+        path.write_bytes(path.read_bytes() + b"changed")
+    else:
+        runner.metadata["retrieval_trace"]["memory_index_sha256"] = "c" * 64
+    with pytest.raises(ValueError, match="changed|provenance/settings"):
+        main.eval_libero(dataclasses.replace(runner.args, resume=True))
+    assert not runner.visits
+
+
+def test_missing_trace_capability_fails_before_any_rollout(runner):
+    with pytest.raises(ValueError, match="retrieval-trace-top-k"):
+        main.eval_libero(dataclasses.replace(runner.args, retrieval_trace_dir=str(runner.results.parent / "traces")))
+    assert not runner.visits
+    assert not runner.results.exists()
+
+
+def test_trace_write_failure_does_not_count_an_episode(traced_runner, monkeypatch):
+    def broken_write(*_, **__):
+        raise OSError("trace disk unavailable")
+
+    monkeypatch.setattr(retrieval_trace.np, "savez_compressed", broken_write)
+    with pytest.raises(OSError, match="trace disk unavailable"):
+        main.eval_libero(traced_runner.args)
+    state = json.loads(traced_runner.results.read_text())
+    assert state["summary"]["completed"] == 0
+    assert state["episodes"][0]["status"] == "error"

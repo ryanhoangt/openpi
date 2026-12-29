@@ -15,6 +15,10 @@ are skipped; the in-flight trial starts again from its initial state. A fully
 completed run performs no more rollouts. The summary includes old and new
 results, without counting retries twice.
 
+Optional [online retrieval traces](RETRIEVAL_TRACE.md) can be recorded alongside
+these results. Their files are linked from the episode ledger and checked on
+resume when tracing is enabled.
+
 The resume contract checks the suite, ordered task selection, trial count,
 seed, replan interval, image/render sizes, warmup and step limits, BDDL contents,
 selected initial-state contents, and stable policy-server metadata. Local RA

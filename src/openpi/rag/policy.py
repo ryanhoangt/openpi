@@ -55,6 +55,7 @@ class ArgsConfig:
     seed: int = 0
     default_prompt: str | None = None
     debug_retrieval: bool = False
+    retrieval_trace_top_k: int = 0  # 0 disables rollout tracing; independent of policy K.
     demo_cache_size: int = 32
     verify_memory_hashes: bool = True
     host: str = "0.0.0.0"
@@ -62,7 +63,11 @@ class ArgsConfig:
     server_id: str | None = None
 
     def __post_init__(self):
-        if (self.k is not None and self.k < 1) or min(self.denoising_steps, self.demo_cache_size) < 1:
+        if (
+            (self.k is not None and self.k < 1)
+            or min(self.denoising_steps, self.demo_cache_size) < 1
+            or self.retrieval_trace_top_k < 0
+        ):
             raise ValueError("Expected positive k, denoising_steps and demo_cache_size")
         if self.partition not in ("train", "evaluation") or not 0 <= self.port <= 65535:
             raise ValueError("Invalid memory partition or port")
@@ -168,6 +173,23 @@ class RAPi05Policy(BasePolicy):
                 for key, prompt in sorted(self.catalog.tasks.items())
             ],
         }
+        if args.retrieval_trace_top_k:
+            if args.retrieval_trace_top_k < self.k:
+                raise ValueError("Trace top-K must cover all policy-selected demonstrations")
+            self._trace_records = {(r["dataset_id"], r["task_id"]): r for r in memory.metadata["tasks"]}
+            self._metadata["retrieval_trace"] = {
+                "schema_version": 1,
+                "top_k": args.retrieval_trace_top_k,
+                "policy_k": self.k,
+                "policy_seed": args.seed,
+                "memory_path": str(memory.directory.resolve()),
+                "memory_index_sha256": file_sha256(memory.directory / "memory.json"),
+                "memory_identity": dataclasses.asdict(memory.identity),
+                "checkpoint_path": metadata["checkpoint_path"],
+                "checkpoint_manifest_sha256": file_sha256(
+                    pathlib.Path(metadata["checkpoint_path"]) / "checkpoint.json"
+                ),
+            }
         if args.default_prompt is not None:
             self.catalog.resolve({}, default_prompt=args.default_prompt)
 
@@ -267,7 +289,36 @@ class RAPi05Policy(BasePolicy):
                     "sources": [dataclasses.asdict(ref.source) for ref in context.references[0]],
                 }
                 logger.info("RA lookup %s: %s", task, result["retrieval"]["sources"])
+            if self.args.retrieval_trace_top_k:
+                result["retrieval_trace"] = self._retrieval_trace(keys, task, prompt, episode, context)
+                traced = self._now()
+                result["policy_timing"]["trace_ms"] = (traced - finished) * 1000
+                result["policy_timing"]["infer_ms"] = (traced - start) * 1000
             return result
+
+    def _retrieval_trace(self, keys, task, prompt, episode, context):
+        record = self._trace_records[task]
+        excluded = dataclasses.asdict(episode) if episode is not None else None
+        available = sum(row["episode"] != excluded for row in record["sources"])
+        k = min(self.args.retrieval_trace_top_k, available)
+        _, indices, scores = self.memory.rank(keys, [task], k=k, exclude_episodes=[episode])[0]
+        selected = [dataclasses.asdict(ref.source) for ref in context.references[0]]
+        sources = [record["sources"][index] for index in indices]
+        if sources[: self.k] != selected or not torch.allclose(scores[: self.k], context.scores[0].float().cpu()):
+            raise RuntimeError("Diagnostic ranking disagrees with the demonstrations used by the policy")
+        return {
+            "schema_version": 1,
+            "dataset_id": task[0],
+            "task_id": task[1],
+            "prompt": prompt,
+            "memory_index_sha256": self._metadata["retrieval_trace"]["memory_index_sha256"],
+            "query_key": keys[0].float().cpu().numpy(),
+            "selected_sources": selected,
+            "selected_scores": context.scores[0].float().cpu().numpy(),
+            "topk_indices": np.asarray(indices, dtype=np.int64),
+            "topk_sources": sources,
+            "topk_scores": scores.numpy(),
+        }
 
 
 def _checkpoint_directory(path: pathlib.Path) -> pathlib.Path:

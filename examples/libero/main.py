@@ -1,6 +1,7 @@
 # ruff: noqa: UP007, UP045
 # The LIBERO simulator environment uses Python 3.8.
 import collections
+import contextlib
 import dataclasses
 import hashlib
 import logging
@@ -18,6 +19,7 @@ import tyro
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from examples.libero import eval_state
+from examples.libero import retrieval_trace
 
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
 LIBERO_ENV_RESOLUTION = 256  # resolution used to render training data
@@ -54,6 +56,8 @@ class Args:
     policy_id: Optional[str] = None  # Required for resume if the server does not identify its checkpoint.
     import_legacy_log: Optional[str] = None  # Explicitly adopt completed episodes from one old eval log.
     import_only: bool = False  # Validate/publish the legacy ledger without starting rollouts.
+
+    retrieval_trace_dir: Optional[str] = None  # Record online retrieval diagnostics when supplied.
 
     def __post_init__(self):
         if min(self.resize_size, self.replan_steps, self.num_trials_per_task) < 1 or self.num_steps_wait < 0:
@@ -102,13 +106,14 @@ def _plan(args, suite):
     return maximum[args.task_suite_name], task_ids, plan
 
 
-def _rollout(args, env, initial_state, description, client, max_steps):
+def _rollout(args, env, initial_state, description, client, max_steps, trace=None):
     env.reset()
     obs = env.set_init_state(initial_state)
     action_plan = collections.deque()
     images = []
     control_steps = 0
     success = False
+    chunk_index = 0
     for step in range(max_steps + args.num_steps_wait):
         if step < args.num_steps_wait:
             obs, _, _, _ = env.step(LIBERO_DUMMY_ACTION)
@@ -134,11 +139,19 @@ def _rollout(args, env, initial_state, description, client, max_steps):
                 ),
                 "prompt": description,
             }
-            chunk = np.asarray(client.infer(request)["actions"])
+            response = client.infer(request)
+            chunk = np.asarray(response["actions"])
             if chunk.ndim != 2 or chunk.shape[1] != 7 or len(chunk) < args.replan_steps or not np.isfinite(chunk).all():
                 raise ValueError("Policy must return finite [horizon,7] actions with horizon >= replan_steps")
+            if trace is not None:
+                trace.query(request, response, control_step=control_steps, simulator_step=step)
             action_plan.extend(chunk[: args.replan_steps])
-        obs, _, done, _ = env.step(action_plan.popleft().tolist())
+            chunk_index = 0
+        action = action_plan.popleft()
+        obs, _, done, _ = env.step(action.tolist())
+        if trace is not None:
+            trace.executed(action, simulator_step=step, chunk_index=chunk_index)
+        chunk_index += 1
         control_steps += 1
         if done:
             success = True
@@ -184,6 +197,9 @@ def eval_libero(args: Args) -> None:
     suite = _get_suite(args.task_suite_name)
     max_steps, task_ids, plan = _plan(args, suite)
     client = _websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
+    server_metadata = client.get_server_metadata()
+    if args.retrieval_trace_dir:
+        retrieval_trace.capability(server_metadata)
     contract = {
         "protocol": "libero_episode_boundary_v1",
         "task_suite_name": args.task_suite_name,
@@ -197,7 +213,7 @@ def eval_libero(args: Args) -> None:
         "render_resolution": LIBERO_ENV_RESOLUTION,
         "tasks": [signature for _, _, _, signature in plan],
         "policy": eval_state.policy_identity(
-            client.get_server_metadata(), args.policy_id, require=bool(args.resume or args.import_legacy_log)
+            server_metadata, args.policy_id, require=bool(args.resume or args.import_legacy_log)
         ),
     }
     if not args.policy_id and not any(
@@ -224,51 +240,83 @@ def eval_libero(args: Args) -> None:
         _print_summary(results)
         if args.import_only:
             return
-        for task_id, task, states, _ in tqdm.tqdm(plan):
-            pending = [trial for trial in range(args.num_trials_per_task) if not results.completed(task_id, trial)]
-            if not pending:
-                logging.info("Skipping completed task %d", task_id)
-                continue
-            env, description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed)
-            try:
-                for trial in tqdm.tqdm(pending):
-                    logging.info("Task %d / trial %d: %s", task_id, trial, description)
-                    try:
-                        success, steps, images = _rollout(args, env, states[trial], str(description), client, max_steps)
-                        video = _write_video(args, results.state["run_id"], task_id, trial, success, images)
-                        results.record(
-                            {
-                                "task_id": task_id,
-                                "trial_id": trial,
-                                "initial_state_id": trial,
-                                "status": "completed",
-                                "success": bool(success),
-                                "control_steps": steps,
-                                "video_path": video,
-                                "source": "eval",
-                            }
+        trace_context = (
+            retrieval_trace.TraceRun(args.retrieval_trace_dir, results.state["run_id"], contract, server_metadata)
+            if args.retrieval_trace_dir
+            else contextlib.nullcontext(None)
+        )
+        with trace_context as traces:
+            if traces is not None:
+                for record in results.state["episodes"]:
+                    if record["status"] == "completed" and record.get("retrieval_trace"):
+                        retrieval_trace.validate_reference(
+                            record["retrieval_trace"],
+                            run_id=results.state["run_id"],
+                            task_id=record["task_id"],
+                            trial_id=record["trial_id"],
+                            success=record["success"],
                         )
-                    except Exception as error:
-                        results.record(
-                            {
-                                "task_id": task_id,
-                                "trial_id": trial,
-                                "initial_state_id": trial,
-                                "status": "error",
-                                "error": f"{type(error).__name__}: {error}",
-                                "source": "eval",
-                            }
-                        )
-                        logging.exception("Episode interrupted; resume will retry task %d / trial %d", task_id, trial)
-                        raise
-                    summary = results.state["summary"]
-                    logging.info("Success: %s", success)
-                    logging.info("# episodes completed so far: %d", summary["completed"])
-                    logging.info("# successes: %d (%.1f%%)", summary["successes"], summary["success_rate"] * 100)
-            finally:
-                env.close()
-            _print_summary(results)
+            _evaluate_pending(args, plan, results, client, max_steps, traces)
+
+
+def _evaluate_pending(args, plan, results, client, max_steps, traces):
+    for task_id, task, states, _ in tqdm.tqdm(plan):
+        pending = [trial for trial in range(args.num_trials_per_task) if not results.completed(task_id, trial)]
+        if not pending:
+            logging.info("Skipping completed task %d", task_id)
+            continue
+        env, description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed)
+        try:
+            for trial in tqdm.tqdm(pending):
+                logging.info("Task %d / trial %d: %s", task_id, trial, description)
+                trace = traces.episode(task_id, trial, str(description)) if traces is not None else None
+                try:
+                    success, steps, images = _rollout(
+                        args, env, states[trial], str(description), client, max_steps, trace
+                    )
+                    video = _write_video(args, results.state["run_id"], task_id, trial, success, images)
+                    reference = trace.finish(status="completed", success=bool(success)) if trace is not None else None
+                    results.record(
+                        {
+                            "task_id": task_id,
+                            "trial_id": trial,
+                            "initial_state_id": trial,
+                            "status": "completed",
+                            "success": bool(success),
+                            "control_steps": steps,
+                            "video_path": video,
+                            "source": "eval",
+                            **({"retrieval_trace": reference} if reference is not None else {}),
+                        }
+                    )
+                except BaseException as error:
+                    reference = None
+                    if trace is not None:
+                        try:
+                            reference = trace.finish(status="interrupted", error=f"{type(error).__name__}: {error}")
+                        except Exception:
+                            logging.exception("Could not save the interrupted retrieval trace")
+                    results.record(
+                        {
+                            "task_id": task_id,
+                            "trial_id": trial,
+                            "initial_state_id": trial,
+                            "status": "error",
+                            "error": f"{type(error).__name__}: {error}",
+                            "source": "eval",
+                            **({"retrieval_trace": reference} if reference is not None else {}),
+                        }
+                    )
+                    logging.exception("Episode interrupted; resume will retry task %d / trial %d", task_id, trial)
+                    raise
+                summary = results.state["summary"]
+                logging.info("Success: %s", success)
+                logging.info("# episodes completed so far: %d", summary["completed"])
+                logging.info("# successes: %d (%.1f%%)", summary["successes"], summary["success_rate"] * 100)
+        finally:
+            env.close()
         _print_summary(results)
+    _print_summary(results)
 
 
 def _get_libero_env(task, resolution, seed):

@@ -34,7 +34,9 @@ def file_digest(path):
 
 def policy_identity(metadata, policy_id=None, *, require=True):
     """Ignore runtime addresses/processes, retain advertised model/retrieval settings."""
-    stable = canonical({k: v for k, v in metadata.items() if k not in ("pid", "server_id", "device")})
+    stable = canonical(
+        {k: v for k, v in metadata.items() if k not in ("pid", "server_id", "device", "retrieval_trace")}
+    )
     if require and not policy_id and not any(k in stable for k in ("checkpoint_path", "checkpoint_sha256", "model_id")):
         raise ValueError("Server has no checkpoint identity; supply --args.policy-id identifying the exact weights")
     result = {"policy_id": policy_id, "server_metadata": stable}
@@ -48,7 +50,7 @@ def _utc_now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _atomic_json(path, value):
+def write_atomic_json(path, value):
     temporary = path.with_name(path.name + ".tmp")
     try:
         with temporary.open("w") as stream:
@@ -166,7 +168,7 @@ class EvalResults:
             if any(r["status"] == "error" for r in state["episodes"])
             else "running"
         )
-        _atomic_json(self.path, state)
+        write_atomic_json(self.path, state)
         self.state = state
 
     def initialize(self):

@@ -12,6 +12,8 @@ See the [implementation plan](../../docs/ravla_pi05_implementation_plan.md).
 The [dataset retrieval explorer](RETRIEVAL_VIEWER.md) adapts RA-VLA's offline
 visualizer: `precompute_retrieval.py` exports query/top-K demo snapshots, then
 `retrieval_viewer.py` browses them on CPU with no model or simulator loaded.
+The evaluator also supports [online retrieval trace recording](../../examples/libero/RETRIEVAL_TRACE.md)
+with `--retrieval-trace-top-k` on the server and `--args.retrieval-trace-dir` on the client.
 
 ## Environment
 

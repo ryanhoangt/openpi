@@ -5,6 +5,7 @@ This example runs the LIBERO benchmark: https://github.com/Lifelong-Robot-Learni
 The evaluator saves results per episode and supports `--args.resume`. See
 [resume and legacy-run import](RESUME.md) for checkpoint/config validation,
 the results ledger, and continuing runs started with the earlier script.
+For online retrieval diagnostics, see [recording rollout traces](RETRIEVAL_TRACE.md).
 
 Note: When updating requirements.txt in this directory, there is an additional flag `--extra-index-url https://download.pytorch.org/whl/cu113` that must be added to the `uv pip compile` command.
 

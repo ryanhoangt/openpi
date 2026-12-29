@@ -244,8 +244,10 @@ def test_reset_noise_validation_and_input_contract(artifacts):
 
 
 @pytest.mark.parametrize("artifacts", ["frozen_vlm", "full_ft"], indirect=True)
-def test_actual_websocket_client_server_round_trip(artifacts):
-    local, remote = create_policy(artifacts.args), create_policy(artifacts.args)
+@pytest.mark.parametrize("trace_k", [0, 10])
+def test_actual_websocket_client_server_round_trip(artifacts, trace_k):
+    args = dataclasses.replace(artifacts.args, retrieval_trace_top_k=trace_k)
+    local, remote = create_policy(args), create_policy(args)
     requests = [_request(artifacts.evaluation, frame=frame) for frame in (0, 3, 0)]
     expected = [local.infer(obs) for obs in requests]
     server = websocket_policy_server.WebsocketPolicyServer(remote, metadata=remote.metadata)
@@ -262,6 +264,14 @@ def test_actual_websocket_client_server_round_trip(artifacts):
                 np.testing.assert_array_equal(actual["actions"], target["actions"])
                 np.testing.assert_array_equal(actual["retrieval"]["scores"], target["retrieval"]["scores"])
                 assert actual["retrieval"]["sources"] == target["retrieval"]["sources"]
+                if trace_k:
+                    assert actual["retrieval_trace"]["selected_sources"] == target["retrieval"]["sources"]
+                    np.testing.assert_array_equal(
+                        actual["retrieval_trace"]["query_key"], target["retrieval_trace"]["query_key"]
+                    )
+                    np.testing.assert_array_equal(
+                        actual["retrieval_trace"]["topk_scores"], target["retrieval_trace"]["topk_scores"]
+                    )
                 assert actual["server_timing"]["infer_ms"] >= 0
         finally:
             client._ws.close()  # noqa: SLF001
@@ -278,6 +288,40 @@ def test_actual_websocket_client_server_round_trip(artifacts):
             await asyncio.to_thread(exchange, websocket.sockets[0].getsockname()[1])
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("artifacts", ["frozen_vlm", "full_ft"], indirect=True)
+def test_trace_reuses_query_encoder_and_does_not_change_actions(artifacts, monkeypatch):
+    plain = create_policy(artifacts.args)
+    traced = create_policy(dataclasses.replace(artifacts.args, retrieval_trace_top_k=10))
+    count = []
+    forward = traced.encoder.forward
+
+    def record(observation):
+        count.append(1)
+        return forward(observation)
+
+    monkeypatch.setattr(traced.encoder, "forward", record)
+    obs = _request(artifacts.evaluation)
+    noise = np.zeros((3, 32), dtype=np.float32)
+    expected = plain.infer(obs, noise=noise)
+    actual = traced.infer(obs, noise=noise)
+    np.testing.assert_array_equal(actual["actions"], expected["actions"])
+    assert len(count) == 1
+    assert "retrieval_trace" not in expected
+    assert "retrieval_trace" not in plain.metadata
+    trace = actual["retrieval_trace"]
+    assert len(trace["topk_sources"]) == 2  # Memory has two candidates; diagnostic top-10 is clipped.
+    assert trace["selected_sources"] == expected["retrieval"]["sources"] == trace["topk_sources"][:1]
+    assert traced.k == traced.metadata["retrieval_trace"]["policy_k"] == 1
+    assert traced.metadata["retrieval_trace"]["memory_index_sha256"] == file_sha256(
+        artifacts.args.memory_path / "memory.json"
+    )
+    _, indices, scores = traced.memory.rank(
+        torch.from_numpy(trace["query_key"][None]), [(trace["dataset_id"], trace["task_id"])], k=2
+    )[0]
+    np.testing.assert_array_equal(trace["topk_indices"], indices)
+    np.testing.assert_array_equal(trace["topk_scores"], scores.numpy())
 
 
 @pytest.mark.parametrize("case", ["base", "retriever", "memory", "partition", "config", "raw_source", "k"])
