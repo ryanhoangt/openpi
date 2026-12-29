@@ -1,19 +1,23 @@
+# ruff: noqa: UP007, UP045
+# The LIBERO simulator environment uses Python 3.8.
 import collections
 import dataclasses
-import datetime
+import hashlib
 import logging
 import math
 import pathlib
+import sys
+from typing import Optional
 
 import imageio
-from libero.libero import benchmark
-from libero.libero import get_libero_path
-from libero.libero.envs import OffScreenRenderEnv
 import numpy as np
 from openpi_client import image_tools
 from openpi_client import websocket_client_policy as _websocket_client_policy
 import tqdm
 import tyro
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from examples.libero import eval_state
 
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
 LIBERO_ENV_RESOLUTION = 256  # resolution used to render training data
@@ -37,7 +41,7 @@ class Args:
     )
     num_steps_wait: int = 10  # Number of steps to wait for objects to stabilize i n sim
     num_trials_per_task: int = 20  # Number of rollouts per task
-    task_ids: str = None
+    task_ids: Optional[str] = None
 
     #################################################################################################################
     # Utils
@@ -45,176 +49,234 @@ class Args:
     video_out_path: str = "data/libero/videos"  # Path to save videos
 
     seed: int = 7  # Random Seed (for reproducibility)
+    results_path: Optional[str] = None  # Default: <video_out_path>/results.json
+    resume: bool = False
+    policy_id: Optional[str] = None  # Required for resume if the server does not identify its checkpoint.
+    import_legacy_log: Optional[str] = None  # Explicitly adopt completed episodes from one old eval log.
+    import_only: bool = False  # Validate/publish the legacy ledger without starting rollouts.
+
+    def __post_init__(self):
+        if min(self.resize_size, self.replan_steps, self.num_trials_per_task) < 1 or self.num_steps_wait < 0:
+            raise ValueError("Invalid image/replan/trial/warmup settings")
+        if self.import_legacy_log and self.resume:
+            raise ValueError("Use --args.import-legacy-log once, then --args.resume on subsequent invocations")
+        if self.import_only and not self.import_legacy_log:
+            raise ValueError("--args.import-only requires --args.import-legacy-log")
+
+
+def _get_suite(name):
+    from libero.libero import benchmark
+
+    return benchmark.get_benchmark_dict()[name]()
+
+
+def _task_path(task):
+    from libero.libero import get_libero_path
+
+    return pathlib.Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
+
+
+def _plan(args, suite):
+    maximum = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520, "libero_90": 400}
+    if args.task_suite_name not in maximum:
+        raise ValueError(f"Unknown task suite: {args.task_suite_name}")
+    task_ids = [int(x) for x in args.task_ids.split(",")] if args.task_ids else list(range(suite.n_tasks))
+    if not task_ids or len(set(task_ids)) != len(task_ids) or any(t < 0 or t >= suite.n_tasks for t in task_ids):
+        raise ValueError("Task IDs must be distinct valid suite indices")
+    plan = []
+    for task_id in task_ids:
+        task = suite.get_task(task_id)
+        states = suite.get_task_init_states(task_id)
+        if args.num_trials_per_task > len(states):
+            raise ValueError("Requested more trials than available LIBERO initial states")
+        selected = np.ascontiguousarray(np.asarray(states[: args.num_trials_per_task]))
+        signature = {
+            "task_id": task_id,
+            "description": str(task.language),
+            "bddl_sha256": eval_state.file_digest(_task_path(task)),
+            "initial_states_sha256": hashlib.sha256(selected.tobytes()).hexdigest(),
+            "initial_states_shape": list(selected.shape),
+            "initial_states_dtype": str(selected.dtype),
+        }
+        plan.append((task_id, task, states, signature))
+    return maximum[args.task_suite_name], task_ids, plan
+
+
+def _rollout(args, env, initial_state, description, client, max_steps):
+    env.reset()
+    obs = env.set_init_state(initial_state)
+    action_plan = collections.deque()
+    images = []
+    control_steps = 0
+    success = False
+    for step in range(max_steps + args.num_steps_wait):
+        if step < args.num_steps_wait:
+            obs, _, _, _ = env.step(LIBERO_DUMMY_ACTION)
+            continue
+        # Dataset and policy inputs share this 180-degree camera rotation.
+        img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
+        wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
+        img = image_tools.convert_to_uint8(image_tools.resize_with_pad(img, args.resize_size, args.resize_size))
+        wrist_img = image_tools.convert_to_uint8(
+            image_tools.resize_with_pad(wrist_img, args.resize_size, args.resize_size)
+        )
+        images.append(img)
+        if not action_plan:
+            request = {
+                "observation/image": img,
+                "observation/wrist_image": wrist_img,
+                "observation/state": np.concatenate(
+                    (
+                        obs["robot0_eef_pos"],
+                        _quat2axisangle(obs["robot0_eef_quat"]),
+                        obs["robot0_gripper_qpos"],
+                    )
+                ),
+                "prompt": description,
+            }
+            chunk = np.asarray(client.infer(request)["actions"])
+            if chunk.ndim != 2 or chunk.shape[1] != 7 or len(chunk) < args.replan_steps or not np.isfinite(chunk).all():
+                raise ValueError("Policy must return finite [horizon,7] actions with horizon >= replan_steps")
+            action_plan.extend(chunk[: args.replan_steps])
+        obs, _, done, _ = env.step(action_plan.popleft().tolist())
+        control_steps += 1
+        if done:
+            success = True
+            break
+    return success, control_steps, images
+
+
+def _write_video(args, run_id, task_id, trial_id, success, images):
+    directory = pathlib.Path(args.video_out_path) / f"task_{task_id:03d}"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{run_id}--task={task_id:03d}--trial={trial_id:03d}--success={success}.mp4"
+    temporary = path.with_name(path.stem + ".partial.mp4")
+    try:
+        imageio.mimwrite(temporary, [np.asarray(image) for image in images], fps=10)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return str(path.resolve())
+
+
+def _print_summary(results):
+    summary = results.state["summary"]
+    logging.info("================ TASK-WISE RESULTS ================")
+    for task_id, values in summary["per_task"].items():
+        logging.info(
+            "Task %s: %d/%d successful (%s)",
+            task_id,
+            values["successes"],
+            values["completed"],
+            "{:.3f}".format(values["success_rate"]) if values["success_rate"] is not None else "pending",
+        )
+    logging.info(
+        "Total episodes: %d/%d; successes: %d; overall success rate: %s",
+        summary["completed"],
+        summary["planned"],
+        summary["successes"],
+        summary["success_rate"],
+    )
 
 
 def eval_libero(args: Args) -> None:
-    # Set random seed
     np.random.seed(args.seed)
-
-    # Initialize LIBERO task suite
-    benchmark_dict = benchmark.get_benchmark_dict()
-    task_suite = benchmark_dict[args.task_suite_name]()
-    num_tasks_in_suite = task_suite.n_tasks
-    logging.info(f"Task suite: {args.task_suite_name}")
-
-    pathlib.Path(args.video_out_path).mkdir(parents=True, exist_ok=True)
-    # Shared prefix for every video in this run so reruns into the same folder
-    # coexist instead of overwriting each other.
-    run_timestamp = datetime.datetime.now().strftime("%Y_%m_%d-%H_%M_%S")
-    logging.info(f"Video output root: {args.video_out_path} (run timestamp: {run_timestamp})")
-
-    if args.task_suite_name == "libero_spatial":
-        max_steps = 220  # longest training demo has 193 steps
-    elif args.task_suite_name == "libero_object":
-        max_steps = 280  # longest training demo has 254 steps
-    elif args.task_suite_name == "libero_goal":
-        max_steps = 300  # longest training demo has 270 steps
-    elif args.task_suite_name == "libero_10":
-        max_steps = 520  # longest training demo has 505 steps
-    elif args.task_suite_name == "libero_90":
-        max_steps = 400  # longest training demo has 373 steps
-    else:
-        raise ValueError(f"Unknown task suite: {args.task_suite_name}")
-
+    suite = _get_suite(args.task_suite_name)
+    max_steps, task_ids, plan = _plan(args, suite)
     client = _websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
-    if args.task_ids:
-        # parse "5,6,7" → [5, 6, 7]
-        task_id_list = [int(x) for x in args.task_ids.split(",")]
-    else:
-        task_id_list = list(range(num_tasks_in_suite))
-
-    # Start evaluation
-    total_episodes, total_successes = 0, 0
-    task_results = {}  # task_id -> success_rate
-    logging.info(f"Evaluating on tasks: {task_id_list}")
-    for task_id in tqdm.tqdm(task_id_list):
-        # Get task
-        task = task_suite.get_task(task_id)
-
-        # Get default LIBERO initial states
-        initial_states = task_suite.get_task_init_states(task_id)
-
-        # Initialize LIBERO environment and task description
-        env, task_description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed)
-
-        # Start episodes
-        task_episodes, task_successes = 0, 0
-        for episode_idx in tqdm.tqdm(range(args.num_trials_per_task)):
-            logging.info(f"\nTask: {task_description}")
-
-            # Reset environment
-            env.reset()
-            action_plan = collections.deque()
-
-            # Set initial states
-            obs = env.set_init_state(initial_states[episode_idx])
-
-            # Setup
-            t = 0
-            replay_images = []
-
-            logging.info(f"Starting episode {task_episodes+1}...")
-            while t < max_steps + args.num_steps_wait:
-                try:
-                    # IMPORTANT: Do nothing for the first few timesteps because the simulator drops objects
-                    # and we need to wait for them to fall
-                    if t < args.num_steps_wait:
-                        obs, reward, done, info = env.step(LIBERO_DUMMY_ACTION)
-                        t += 1
-                        continue
-
-                    # Get preprocessed image
-                    # IMPORTANT: rotate 180 degrees to match train preprocessing
-                    img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
-                    wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
-                    img = image_tools.convert_to_uint8(
-                        image_tools.resize_with_pad(img, args.resize_size, args.resize_size)
-                    )
-                    wrist_img = image_tools.convert_to_uint8(
-                        image_tools.resize_with_pad(wrist_img, args.resize_size, args.resize_size)
-                    )
-
-                    # Save preprocessed image for replay video
-                    replay_images.append(img)
-
-                    if not action_plan:
-                        # Finished executing previous action chunk -- compute new chunk
-                        # Prepare observations dict
-                        element = {
-                            "observation/image": img,
-                            "observation/wrist_image": wrist_img,
-                            "observation/state": np.concatenate(
-                                (
-                                    obs["robot0_eef_pos"],
-                                    _quat2axisangle(obs["robot0_eef_quat"]),
-                                    obs["robot0_gripper_qpos"],
-                                )
-                            ),
-                            "prompt": str(task_description),
-                        }
-
-                        # Query model to get action
-                        action_chunk = client.infer(element)["actions"]
-                        assert (
-                            len(action_chunk) >= args.replan_steps
-                        ), f"We want to replan every {args.replan_steps} steps, but policy only predicts {len(action_chunk)} steps."
-                        action_plan.extend(action_chunk[: args.replan_steps])
-
-                    action = action_plan.popleft()
-
-                    # Execute action in environment
-                    obs, reward, done, info = env.step(action.tolist())
-                    if done:
-                        task_successes += 1
-                        total_successes += 1
-                        break
-                    t += 1
-
-                except Exception as e:
-                    logging.error(f"Caught exception: {e}")
-                    break
-
-            task_episodes += 1
-            total_episodes += 1
-
-            # Save a replay video of the episode.
-            # Layout: <video_out_path>/<task_segment>/<ts>--episode={N:03d}--success={done}.mp4
-            task_segment = task_description.replace(" ", "_")
-            task_dir = pathlib.Path(args.video_out_path) / task_segment
-            task_dir.mkdir(parents=True, exist_ok=True)
-            video_path = task_dir / f"{run_timestamp}--episode={total_episodes:03d}--success={done}.mp4"
-            imageio.mimwrite(
-                video_path,
-                [np.asarray(x) for x in replay_images],
-                fps=10,
+    contract = {
+        "protocol": "libero_episode_boundary_v1",
+        "task_suite_name": args.task_suite_name,
+        "task_ids": task_ids,
+        "num_trials_per_task": args.num_trials_per_task,
+        "resize_size": args.resize_size,
+        "replan_steps": args.replan_steps,
+        "num_steps_wait": args.num_steps_wait,
+        "seed": args.seed,
+        "max_steps": max_steps,
+        "render_resolution": LIBERO_ENV_RESOLUTION,
+        "tasks": [signature for _, _, _, signature in plan],
+        "policy": eval_state.policy_identity(
+            client.get_server_metadata(), args.policy_id, require=bool(args.resume or args.import_legacy_log)
+        ),
+    }
+    if not args.policy_id and not any(
+        key in contract["policy"]["server_metadata"] for key in ("checkpoint_path", "checkpoint_sha256", "model_id")
+    ):
+        logging.info("Server has no checkpoint ID; set --args.policy-id on the first invocation to enable resume")
+    results_path = (
+        pathlib.Path(args.results_path) if args.results_path else pathlib.Path(args.video_out_path) / "results.json"
+    )
+    with eval_state.EvalResults(results_path, contract, resume=args.resume) as results:
+        if args.import_legacy_log:
+            records, provenance = eval_state.import_legacy(args.import_legacy_log, args.video_out_path, contract)
+            results.import_records(records, provenance)
+            logging.info(
+                "Imported %d old episode records. Original logs did not fingerprint policy/config; "
+                "the explicit import binds them to the supplied current contract.",
+                len(records),
             )
-
-            # Log current results
-            logging.info(f"Success: {done}")
-            logging.info(f"# episodes completed so far: {total_episodes}")
-            logging.info(f"# successes: {total_successes} ({total_successes / total_episodes * 100:.1f}%)")
-
-        task_success_rate = float(task_successes) / float(task_episodes)
-        task_results[task_id] = task_success_rate
-        # Log final results
-        logging.info(f"Current task success rate: {float(task_successes) / float(task_episodes)}")
-        logging.info(f"Current total success rate: {float(total_successes) / float(total_episodes)}")
-
-    # logging.info(f"Total success rate: {float(total_successes) / float(total_episodes)}")
-    # ==== FINAL SUMMARY ====
-    logging.info("\n================ FINAL TASK-WISE RESULTS ================")
-    for tid, rate in task_results.items():
-        logging.info(f"Task {tid}: {rate:.3f}")
-
-    overall = float(total_successes) / float(total_episodes)
-    logging.info(f"\nOverall success rate: {overall:.3f}")
-    logging.info(f"Total episodes: {total_episodes}")
+        else:
+            results.initialize()
+        logging.info("Task suite: %s", args.task_suite_name)
+        logging.info("Evaluation results: %s", results_path)
+        logging.info("Evaluating on tasks: %s", task_ids)
+        _print_summary(results)
+        if args.import_only:
+            return
+        for task_id, task, states, _ in tqdm.tqdm(plan):
+            pending = [trial for trial in range(args.num_trials_per_task) if not results.completed(task_id, trial)]
+            if not pending:
+                logging.info("Skipping completed task %d", task_id)
+                continue
+            env, description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed)
+            try:
+                for trial in tqdm.tqdm(pending):
+                    logging.info("Task %d / trial %d: %s", task_id, trial, description)
+                    try:
+                        success, steps, images = _rollout(args, env, states[trial], str(description), client, max_steps)
+                        video = _write_video(args, results.state["run_id"], task_id, trial, success, images)
+                        results.record(
+                            {
+                                "task_id": task_id,
+                                "trial_id": trial,
+                                "initial_state_id": trial,
+                                "status": "completed",
+                                "success": bool(success),
+                                "control_steps": steps,
+                                "video_path": video,
+                                "source": "eval",
+                            }
+                        )
+                    except Exception as error:
+                        results.record(
+                            {
+                                "task_id": task_id,
+                                "trial_id": trial,
+                                "initial_state_id": trial,
+                                "status": "error",
+                                "error": f"{type(error).__name__}: {error}",
+                                "source": "eval",
+                            }
+                        )
+                        logging.exception("Episode interrupted; resume will retry task %d / trial %d", task_id, trial)
+                        raise
+                    summary = results.state["summary"]
+                    logging.info("Success: %s", success)
+                    logging.info("# episodes completed so far: %d", summary["completed"])
+                    logging.info("# successes: %d (%.1f%%)", summary["successes"], summary["success_rate"] * 100)
+            finally:
+                env.close()
+            _print_summary(results)
+        _print_summary(results)
 
 
 def _get_libero_env(task, resolution, seed):
     """Initializes and returns the LIBERO environment, along with the task description."""
+    from libero.libero.envs import OffScreenRenderEnv
+
     task_description = task.language
-    task_bddl_file = pathlib.Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
+    task_bddl_file = _task_path(task)
     env_args = {"bddl_file_name": task_bddl_file, "camera_heights": resolution, "camera_widths": resolution}
     env = OffScreenRenderEnv(**env_args)
     env.seed(seed)  # IMPORTANT: seed seems to affect object positions even when using fixed initial state
