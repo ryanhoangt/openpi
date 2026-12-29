@@ -7,6 +7,13 @@ The evaluator saves results per episode and supports `--args.resume`. See
 the results ledger, and continuing runs started with the earlier script.
 For online retrieval diagnostics, see [recording rollout traces](RETRIEVAL_TRACE.md).
 
+Rollout MP4s show the external camera on the **left** and wrist camera on the
+**right** after the same rotation/resize used for policy inputs. At the default
+resize size, each frame is `224 x 448` (height x width), saved at 10 FPS without
+the simulator warmup frames. Newly completed episode records include
+`video_layout: external_left_wrist_right`. Existing single-camera videos remain
+as they were; resumed runs save the new layout for newly executed episodes.
+
 Note: When updating requirements.txt in this directory, there is an additional flag `--extra-index-url https://download.pytorch.org/whl/cu113` that must be added to the `uv pip compile` command.
 
 This example requires git submodules to be initialized. Don't forget to run:

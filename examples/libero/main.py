@@ -125,7 +125,9 @@ def _rollout(args, env, initial_state, description, client, max_steps, trace=Non
         wrist_img = image_tools.convert_to_uint8(
             image_tools.resize_with_pad(wrist_img, args.resize_size, args.resize_size)
         )
-        images.append(img)
+        # The rollout video shows external (left) and wrist (right); policy
+        # observations remain separate camera images.
+        images.append(np.concatenate((img, wrist_img), axis=1))
         if not action_plan:
             request = {
                 "observation/image": img,
@@ -285,6 +287,7 @@ def _evaluate_pending(args, plan, results, client, max_steps, traces):
                             "success": bool(success),
                             "control_steps": steps,
                             "video_path": video,
+                            "video_layout": "external_left_wrist_right",
                             "source": "eval",
                             **({"retrieval_trace": reference} if reference is not None else {}),
                         }

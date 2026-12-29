@@ -311,3 +311,47 @@ def test_trace_write_failure_does_not_count_an_episode(traced_runner, monkeypatc
     state = json.loads(traced_runner.results.read_text())
     assert state["summary"]["completed"] == 0
     assert state["episodes"][0]["status"] == "error"
+
+
+def test_rollout_video_pairs_cameras_without_changing_policy_inputs():
+    external = np.arange(8 * 8 * 3, dtype=np.uint8).reshape(8, 8, 3)
+    wrist = 255 - external
+    requests = []
+    observation = {
+        "agentview_image": external,
+        "robot0_eye_in_hand_image": wrist,
+        "robot0_eef_pos": np.zeros(3),
+        "robot0_eef_quat": np.array([0.0, 0.0, 0.0, 1.0]),
+        "robot0_gripper_qpos": np.zeros(2),
+    }
+
+    class Environment:
+        def reset(self):
+            self.steps = 0
+
+        def set_init_state(self, _):
+            return observation
+
+        def step(self, _):
+            self.steps += 1
+            return observation, 0, self.steps == 4, {}
+
+    class Client:
+        def infer(self, request):
+            requests.append(request)
+            return {"actions": np.zeros((2, 7), dtype=np.float32)}
+
+    args = main.Args(resize_size=8, num_steps_wait=2, replan_steps=2)
+    success, steps, frames = main._rollout(args, Environment(), np.zeros(1), "task", Client(), 3)  # noqa: SLF001
+    assert success
+    assert steps == len(frames) == 2  # Warmup is excluded; only the two control frames are saved.
+    assert len(requests) == 1
+    expected_external = external[::-1, ::-1]
+    expected_wrist = wrist[::-1, ::-1]
+    for frame in frames:
+        assert frame.shape == (8, 16, 3)
+        assert frame.dtype == np.uint8
+        np.testing.assert_array_equal(frame[:, :8], expected_external)
+        np.testing.assert_array_equal(frame[:, 8:], expected_wrist)
+    np.testing.assert_array_equal(requests[0]["observation/image"], expected_external)
+    np.testing.assert_array_equal(requests[0]["observation/wrist_image"], expected_wrist)
