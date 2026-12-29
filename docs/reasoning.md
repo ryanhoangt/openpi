@@ -1,14 +1,16 @@
 # Modular reasoning: contracts and implementation units
 
-Step 1 provides portable input/output contracts in
-`src/openpi/reasoning/contracts.py`. It uses only the Python standard library;
-there is no model loading, inference, hint provider, image rendering, or change
-to RA-VLA training/serving in this unit.
+Steps 1 and 2 are implemented. Step 1 provides portable input/output contracts
+in `src/openpi/reasoning/contracts.py`, using only the Python standard library.
+Step 2 adds a CPU pair exporter/reader in `src/openpi/reasoning/pairs.py`, using
+the existing NumPy and Pillow dependencies. These units do not load a model,
+run inference, provide grounding hints, or change RA-VLA training/serving.
 
 ## Implementation sequence
 
-Each row is intended to be a separately reviewable commit. Step 1 is implemented;
-the remaining rows describe future work, not existing CLI/API functionality.
+Each row is intended to be a separately reviewable commit. Steps 1 and 2 are
+implemented; the remaining rows describe future work, not existing CLI/API
+functionality.
 
 | Unit | Scope | Completion check |
 | --- | --- | --- |
@@ -27,6 +29,91 @@ the remaining rows describe future work, not existing CLI/API functionality.
 The initial path is **1–5 → 9–11**. Keep the existing RA objective and flow source
 fixed when comparing reasoning conditions. Changing flow initialization is a
 separate train-and-evaluate ablation.
+
+## Export LIBERO query/reference pairs (step 2)
+
+Use a **completed** `pi05_dataset_retrieval` cache from
+[`precompute_retrieval.py`](../scripts/rag/RETRIEVAL_VIEWER.md). No retriever,
+actor, simulator, LeRobot video decoding, or GPU is needed. For the existing
+LIBERO-10 cache, the default exports all **564 queries across 10 episodes/tasks**:
+
+```bash
+PYTHONPATH=src .venv-retrieval-viewer/bin/python scripts/reasoning/export_pairs.py \
+  --cache-dir data/rag/retrieval_cache/gos_to_long_evaluation \
+  --output-dir data/reasoning/pairs/gos_to_long_evaluation_top1
+```
+
+The output must be a fresh path (even an existing empty directory is refused).
+An export is built in a temporary sibling directory and published after it
+finishes; a failed validation leaves no partially published bundle. This unit
+is a single-writer exporter, without overwrite or resume behavior.
+
+```text
+gos_to_long_evaluation_top1/
+  manifest.json          # PairManifest: source identity, selection, hashes/counts
+  pairs.jsonl            # One version-1 ReasoningRequest per line
+  images/<sha256>.png    # Lossless RGB images, deduplicated by encoded bytes
+  source/manifest.json   # Exact snapshot of the retrieval cache manifest
+```
+
+Each pair has the instruction, original query dataset/task/episode/frame IDs,
+two ordered views (`external`, `wrist`), and its retrieved reference with source
+IDs, rank and score. Default `--top-k 1` preserves the cache's actual first
+candidate; memory indices are mapped through `candidate_indices`, not treated
+as image-row offsets. No reranking or same-phase filtering takes place. All
+candidate sources in a selected episode must belong to the same dataset/task
+and exclude the entire query episode.
+
+PNG pixels are identical to the stored resized RGB cache images: no additional
+rotation, resize, normalization or overlay is applied. Hashes identify actual
+encoded PNG bytes. Image IDs also identify the source frame/camera, so identical
+pixels from different sources can share an image file without conflating their
+source identities. The manifest records the Pillow encoder version/settings;
+encoded-byte reproducibility across different Pillow versions is not assumed.
+
+The exporter reads only metadata, frame IDs, images, candidate IDs and rankings.
+It never deserializes action targets, action masks or query embeddings from the
+NPZ. These do not appear in reasoning requests or exported image files.
+
+For a small pilot, append `--max-queries-per-episode 2` and choose a new output
+directory (20 pairs for the existing 10-episode cache). Other options:
+
+- `--task-ids 0 1`, `--episode-ids 0`, `--dataset-ids ravla/libero_10`: intersect
+  the filters; requested IDs must survive the combined filters. Task/episode IDs
+  remain local to the dataset, so select dataset IDs when necessary.
+- `--query-stride 2`: take every second **cached query**, not every second
+  original dataset frame. The existing cache already samples every fifth frame.
+- `--max-queries-per-episode N`: apply the limit after the query stride.
+- `--top-k 2`: preserve the first two cached references. Asking for more than a
+  selected episode's cached ranking fails instead of silently clipping.
+
+Load and verify a bundle independently of the original dataset/cache:
+
+```python
+from openpi.reasoning.pairs import read_pairs, resolve_artifact
+
+bundle = "data/reasoning/pairs/gos_to_long_evaluation_top1"
+manifest, requests = read_pairs(bundle)
+pair = requests[0]
+current_image = resolve_artifact(bundle, pair.current.views[0].uri)
+reference_image = resolve_artifact(bundle, pair.references[0].observation.views[0].uri)
+```
+
+Image/artifact URIs are relative to the bundle directory, not the process cwd.
+The directory can be moved or copied without changing requests or fingerprints.
+`read_pairs()` checks source/JSONL/image hashes, counts, image format/dimensions,
+rank/task scope and camera order. `verify_images=False` skips only image-file
+verification for metadata inspection; it still checks the manifests/JSONL.
+
+Pair IDs are stable for the same query identity; the request fingerprint also
+includes selected references, actual image hashes and source-cache fingerprint.
+Changing retrieval can therefore preserve the query ID while changing its
+request fingerprint. A source fingerprint in an annotation alone is not proof
+of a good retrieval or correct future reasoning.
+
+For training, export from the **train** retrieval cache with its existing
+train-only normalization/support protocol. LIBERO-10 exports remain evaluation
+or exploratory prompt-development data under the held-out task protocol.
 
 ## Contract boundaries
 
@@ -143,9 +230,9 @@ parent OpenPI conftest's GPU/dependency imports:
 
 ```bash
 PYTHONPATH=src .venv-retrieval-viewer/bin/python -m pytest \
-  --confcutdir=src/openpi/reasoning src/openpi/reasoning/contracts_test.py -q
-.venv-ravla/bin/ruff check src/openpi/reasoning
-.venv-ravla/bin/ruff format --check src/openpi/reasoning
+  --confcutdir=src/openpi/reasoning src/openpi/reasoning -q
+.venv-ravla/bin/ruff check src/openpi/reasoning scripts/reasoning
+.venv-ravla/bin/ruff format --check src/openpi/reasoning scripts/reasoning
 ```
 
 The tests include a separate Python process with site packages disabled, ensuring
@@ -155,3 +242,17 @@ dataset decoding, model weights, or VLM service is needed.
 Step 1 validation: **59 tests passed** in the lightweight viewer environment;
 Ruff lint and formatting checks passed. Existing model/data dependencies and
 training/serving code are unchanged.
+
+Step 2 validation: **106 reasoning tests passed** (59 contract tests and 47
+exporter/reader tests), with Ruff lint/format checks passing. Fixtures cover
+non-contiguous memory indices, exact RGB pixel preservation, top-K/selection,
+source/partition/exclusion checks, corrupt artifacts, portable loading, and
+object-typed action arrays that would fail if accidentally deserialized. A
+CLI subprocess also checks that Torch/JAX/Streamlit are not imported.
+
+The real export at `data/reasoning/pairs/gos_to_long_evaluation_top1` contains
+**564 pairs / 10 query episodes / 10 tasks / 1,962 unique PNG files**. An
+independent CPU audit compared every query frame, selected demo source/score
+and every unique PNG's decoded pixels against the original cache. All checks
+passed; see the local bundle's `validation.json`. The generated bundle and audit
+report are git-ignored artifacts, not committed datasets.
