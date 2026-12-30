@@ -243,6 +243,74 @@ def test_gaussian_baseline_ablation_matches_native_masked_loss(tiny_policy):
     torch.testing.assert_close(result.loss, expected, atol=1e-6, rtol=1e-6)
 
 
+def test_gaussian_flow_keeps_retrieval_conditioning_and_adherence(tiny_policy, demos, monkeypatch):
+    model = RAPi05(tiny_policy).eval()
+    observation, actions, noise, time, mask = (
+        _observation(),
+        torch.randn(2, 3, 32),
+        torch.randn(2, 3, 32),
+        torch.tensor([0.3, 0.7]),
+        _mask(),
+    )
+    cfg = RAObjectiveConfig(retrieved_initialization=False, margin=100)
+    contexts, inputs = [], []
+    condition, velocity = model.condition_prefix, model.velocity_from_prefix
+
+    def condition_prefix(prefix, context):
+        contexts.append(context)
+        return condition(prefix, context)
+
+    def predict(prefix, state, x_t, timestep):
+        inputs.append((x_t, timestep))
+        return velocity(prefix, state, x_t, timestep)
+
+    monkeypatch.setattr(model, "condition_prefix", condition_prefix)
+    monkeypatch.setattr(model, "velocity_from_prefix", predict)
+    output = compute_ra_loss(model, observation, actions, mask, demos, config=cfg, noise=noise, time=time, train=False)
+    clean = actions.masked_fill(~mask, 0)
+    torch.testing.assert_close(output.source, noise, atol=0, rtol=0)
+    assert not output.source_retrieved_mask.any()
+    torch.testing.assert_close(output.noisy_actions, time[:, None, None] * noise + (1 - time[:, None, None]) * clean)
+    torch.testing.assert_close(output.target_velocity, noise - clean)
+    assert contexts[0] is None  # Current observation is encoded before attaching either demo prefix.
+    assert contexts[1] is demos
+    assert contexts[2] is not None
+    assert contexts[2] is not demos
+    assert inputs[0][0] is inputs[1][0]
+    assert inputs[0][1] is inputs[1][1]
+    assert output.irrelevant_mse is not None
+    assert output.margin_loss > 0  # Large test-only margin exercises both branches.
+    output.loss.backward()
+    assert model.demo_action_proj.weight.grad.abs().sum() > 0
+
+
+def test_gaussian_sampler_uses_noise_and_keeps_demo_prefix(tiny_policy, demos, monkeypatch):
+    model = RAPi05(tiny_policy).eval()
+    noise, target = torch.randn(2, 3, 32), torch.randn(2, 3, 32)
+    cfg = RAObjectiveConfig(retrieved_initialization=False)
+    seen, contexts = [], []
+    build_cache = model.build_cache
+
+    def cache(observation, context):
+        contexts.append(context)
+        return build_cache(observation, context)
+
+    def velocity(_cache, x_t, timestep):
+        seen.append((x_t.clone(), timestep.clone()))
+        return noise - target
+
+    monkeypatch.setattr(model, "build_cache", cache)
+    monkeypatch.setattr(model, "velocity_from_cache", velocity)
+    sample = sample_ra_actions(model, torch.device("cpu"), _observation(), demos, config=cfg, noise=noise, num_steps=4)
+    assert contexts[0] is demos
+    torch.testing.assert_close(seen[0][0], noise, atol=0, rtol=0)
+    torch.testing.assert_close(seen[0][1], torch.ones(2), atol=0, rtol=0)
+    torch.testing.assert_close(sample, target, atol=1e-6, rtol=1e-6)
+    # Changing the sampled Gaussian changes the initial flow state.
+    sample_ra_actions(model, torch.device("cpu"), _observation(), demos, config=cfg, noise=noise + 1, num_steps=1)
+    torch.testing.assert_close(seen[4][0], noise + 1, atol=0, rtol=0)
+
+
 def test_retrieved_sampler_starts_at_mean_and_integrates_toward_target(tiny_policy, demos, monkeypatch):
     model = RAPi05(tiny_policy).eval()
     noise, target, mask = torch.randn(2, 3, 32), torch.randn(2, 3, 32), _mask()

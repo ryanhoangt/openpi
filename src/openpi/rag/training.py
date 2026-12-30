@@ -673,6 +673,14 @@ def run_training(args: ArgsConfig) -> dict:
             optimizer.defaults["eps"],
             args.weight_decay,
         )
+        logger.info(
+            "RA objective: initialization=%s prefix_conditioning=%s adherence=%s margin=%.3g adherence_weight=%.3g",
+            "retrieved_actions" if args.objective.retrieved_initialization else "gaussian",
+            args.objective.prefix_conditioning,
+            args.objective.adherence,
+            args.objective.margin,
+            args.objective.adherence_weight,
+        )
         if total <= args.warmup_steps:
             logger.warning(
                 "Planned %d steps finish during SFT warmup (%d); use an explicit --warmup-steps override if intended",
@@ -772,6 +780,7 @@ def run_training(args: ArgsConfig) -> dict:
             "planned_steps": total,
             "completed": end_step == total,
             "profile": args.profile,
+            "objective": dataclasses.asdict(args.objective),
             "trainable_parameters": trainable,
             "effective_batch_size": args.batch_size * args.gradient_accumulation,
             "steps_per_epoch": sampler.steps_per_epoch,

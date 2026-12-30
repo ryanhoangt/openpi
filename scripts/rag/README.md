@@ -864,6 +864,58 @@ settings, 3/4-epoch budgets, schedule/optimizer mismatch rejection and the GPU
 allocator cap. Full regression: **157 passed / 6 manual tests skipped**.
 The final batch-default/CLI/memory-limit checks were also rerun after selecting 16.
 
+### Gaussian initialization with retrieval conditioning
+
+For the Gaussian-init experiment, set
+`--objective.no-retrieved-initialization`. Retrieval still selects top-1; retrieved
+observations and actions still condition the prefix, and adherence remains
+enabled with margin `0.01` / weight `0.1`. Only the flow source changes: training
+uses `x_t = t * noise + (1 - t) * action`, target `noise - action`, and inference
+starts from Gaussian noise. Demo actions are not copied into the initial action
+state. The saved objective is loaded automatically by stage 4, so serving the new
+checkpoint also uses Gaussian initialization without an additional serving flag.
+
+Start a **fresh run from pi05-base**, using the same SFT optimizer/schedule,
+batch 16, accumulation 1, and three-epoch budget (**32247 updates**):
+
+```bash
+RAVLA_DATASETS=/mnt/data/vhoangth2/repos/Isaac-GR00T-RA-VLA/ra-vla-official-assets/ravla_code/ravla_code_no_model/datasets
+JAX_PLATFORMS=cpu .venv-ravla/bin/python -u scripts/rag/3_train_ravla.py \
+  --retriever-path checkpoints/rag/retriever/gos_to_long \
+  --memory-path data/rag/gos_to_long/train \
+  --pretrained-model-path checkpoints/pi05_base_pytorch \
+  --vla-path checkpoints/rag/vla/gos_to_long_sft_fullft_gaussian_init \
+  --dataset-ids ravla/libero_spatial ravla/libero_object ravla/libero_goal \
+  --dataset-paths "$RAVLA_DATASETS/libero_spatial" "$RAVLA_DATASETS/libero_object" "$RAVLA_DATASETS/libero_goal" \
+  --profile full_ft --batch-size 16 --gradient-accumulation 1 \
+  --num-epochs 3 --num-workers 2 --device cuda \
+  --gpu-memory-limit-gib 58 --save-interval 10000 \
+  --objective.no-retrieved-initialization
+```
+
+Run inside the allocated GPU shell, or prefix the Python command with
+`srun --jobid=YOUR_JOB_ID --overlap --ntasks=1 --cpus-per-task=8 --mem=60G`.
+The startup log prints `initialization=gaussian`, `prefix_conditioning=True`, and
+`adherence=True`; `training_config.json`, checkpoint contracts, and `progress.json`
+also record the objective. Loss is printed every 20 updates (including the first)
+and written every update to `<vla-path>/metrics.jsonl`. Add `--resume` only when
+continuing this same Gaussian run. A checkpoint trained with retrieved init has
+a different objective contract and cannot be resumed under Gaussian init.
+
+Validation on allocation 72151 (H100 80 GB): **70 tests passed / 2 manual tests
+skipped**, including Gaussian training/sampling, checkpoint objective persistence,
+and serving a Gaussian checkpoint with live retrieved-prefix conditioning. A
+real-weight `full_ft` smoke run completed **3 warmup optimizer updates at batch
+16 / accumulation 1** with the full training memory, default adherence settings,
+and the unchanged three-epoch/SFT schedule. Peak Torch memory was **39.28 GiB
+allocated / 45.35 GiB reserved**. Actor/demo parameters updated, VLM gradients
+were present, and retrieval weights stayed fixed without gradients. This checks
+the pipeline, not convergence or LIBERO success. The smoke checkpoint is
+`checkpoints/rag/vla/gos_to_long_gaussian_smoke_72151/step_00000003`; report:
+`data/rag/pi05_gaussian_smoke_72151/validation.json`.
+
+### Earlier retrieved-init GPU probes
+
 Real `full_ft` probes in allocation 71767 (H100 80 GB, 8 CPUs, 64 GiB RAM) used
 the unchanged SFT warmup, original base, 750-step retriever, full train memory,
 four optimizer updates and accumulation 1. Each last update deliberately used

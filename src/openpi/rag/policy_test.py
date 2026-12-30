@@ -24,6 +24,7 @@ from openpi.rag.data import load_norm_stats
 from openpi.rag.memory import file_sha256
 from openpi.rag.memory_building import ArgsConfig as BuildArgs
 from openpi.rag.memory_building import run_build
+from openpi.rag.objectives import RAObjectiveConfig
 from openpi.rag.policy import ArgsConfig
 from openpi.rag.policy import TaskCatalog
 from openpi.rag.policy import create_policy
@@ -111,6 +112,35 @@ def _rehash(path, name):
     value = json.loads(metadata_path.read_text())
     value["artifact_sha256"][name] = file_sha256(path / name)
     metadata_path.write_text(json.dumps(value))
+
+
+def test_gaussian_checkpoint_serves_with_noise_and_retrieved_prefix(artifacts, monkeypatch):
+    train_args = dataclasses.replace(
+        artifacts.fixture.args,
+        vla_path=artifacts.fixture.args.vla_path.parent / "gaussian_vla",
+        profile="full_ft",
+        num_steps=1,
+        objective=RAObjectiveConfig(retrieved_initialization=False),
+    )
+    run_training(train_args)
+    policy = create_policy(dataclasses.replace(artifacts.args, checkpoint_path=train_args.vla_path))
+    assert policy.objective == train_args.objective
+    assert policy.metadata["objective"] == dataclasses.asdict(train_args.objective)
+    seen = []
+    original = policy.model.velocity_from_cache
+
+    def velocity(cache, x_t, timestep):
+        if not seen:
+            seen.append(x_t.clone())
+        return original(cache, x_t, timestep)
+
+    monkeypatch.setattr(policy.model, "velocity_from_cache", velocity)
+    noise = np.full((3, 32), 0.5, dtype=np.float32)
+    output = policy.infer(_request(artifacts.evaluation), noise=noise)
+    torch.testing.assert_close(seen[0], torch.from_numpy(noise)[None], atol=0, rtol=0)
+    assert np.isfinite(output["actions"]).all()
+    assert policy.resolver.encoded_frames == 1
+    assert len(output["retrieval"]["sources"]) == 1
 
 
 @pytest.mark.parametrize("artifacts", ["frozen_vlm", "full_ft"], indirect=True)

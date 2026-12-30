@@ -17,6 +17,13 @@ if TYPE_CHECKING:
 
 @dataclasses.dataclass(frozen=True)
 class RAObjectiveConfig:
+    """Independent RA components, saved with checkpoints for matching inference.
+
+    Set retrieved_initialization=False for Gaussian flow with retrieved prefix
+    conditioning and adherence still enabled. This does not remove demo actions
+    from the conditioning prefix.
+    """
+
     prefix_conditioning: bool = True
     retrieved_initialization: bool = True
     adherence: bool = True

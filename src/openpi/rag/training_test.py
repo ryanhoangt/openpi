@@ -18,6 +18,7 @@ from openpi.rag.memory import DemonstrationMemory
 from openpi.rag.memory import file_sha256
 from openpi.rag.memory_building import ArgsConfig as BuildArgs
 from openpi.rag.memory_building import run_build
+from openpi.rag.objectives import RAObjectiveConfig
 from openpi.rag.objectives import context_tasks
 from openpi.rag.ravla import RAPi05
 from openpi.rag.ravla_test import make_tiny_policy
@@ -294,7 +295,7 @@ def test_negatives_singleton_and_in_batch(prepared):
                 np.testing.assert_array_equal(context.actions[row, demo].numpy(), sample.actions)
 
 
-@pytest.mark.parametrize("case", ["schedule", "profile", "corrupt", "source", "base", "evaluation"])
+@pytest.mark.parametrize("case", ["schedule", "profile", "objective", "corrupt", "source", "base", "evaluation"])
 def test_invalid_resume_or_sources_rejected_before_policy_load(prepared, case):
     args = dataclasses.replace(prepared.args, stop_after_steps=1)
     run_training(args)
@@ -304,6 +305,8 @@ def test_invalid_resume_or_sources_rejected_before_policy_load(prepared, case):
         args = dataclasses.replace(args, num_steps=5)
     elif case == "profile":
         args = dataclasses.replace(args, profile="full_ft")
+    elif case == "objective":
+        args = dataclasses.replace(args, objective=RAObjectiveConfig(retrieved_initialization=False))
     elif case == "corrupt":
         with (_latest(args) / "training_state.pt").open("ab") as stream:
             stream.write(b"corrupt")
@@ -390,6 +393,58 @@ def test_script3_flags(tmp_path):
     assert args.profile == "full_ft"
     assert args.batch_size * args.gradient_accumulation == 4
     assert not args.objective.adherence
+
+
+def test_gaussian_training_cli_preserves_three_epoch_sft_recipe(tmp_path):
+    args = tyro.cli(
+        ArgsConfig,
+        args=[
+            "--retriever-path",
+            str(tmp_path),
+            "--memory-path",
+            str(tmp_path),
+            "--vla-path",
+            str(tmp_path),
+            "--dataset-ids",
+            "test/libero",
+            "--dataset-paths",
+            str(tmp_path),
+            "--num-epochs",
+            "3",
+            "--batch-size",
+            "16",
+            "--gradient-accumulation",
+            "1",
+            "--objective.no-retrieved-initialization",
+        ],
+    )
+    resolved, recipe = resolve_sft_recipe(args)
+    assert resolved.objective == RAObjectiveConfig(retrieved_initialization=False)
+    assert resolved.profile == "full_ft"
+    assert resolved.num_epochs == 3
+    assert resolved.num_steps is None
+    assert resolved.batch_size == 16
+    assert resolved.gradient_accumulation == 1
+    assert resolved.learning_rate == 5e-5
+    assert recipe["lr_schedule"]["warmup_steps"] == 10000
+
+
+def test_gaussian_full_ft_checkpoint_keeps_objective_and_demo_gradients(prepared, caplog):
+    args = dataclasses.replace(
+        prepared.args, profile="full_ft", num_steps=2, objective=RAObjectiveConfig(retrieved_initialization=False)
+    )
+    with caplog.at_level("INFO", logger="openpi.rag.training"):
+        result = run_training(args)
+    assert "initialization=gaussian prefix_conditioning=True adherence=True" in caplog.text
+    assert result["objective"] == dataclasses.asdict(args.objective)
+    assert result["weight_max_abs_change"]["demo_action"] > 0
+    assert result["weight_max_abs_change"]["policy_projector"] > 0
+    assert not result["retrieval_has_gradients"]
+    for name in ("config.json", "checkpoint.json"):
+        value = json.loads((_latest(args) / name).read_text())
+        contract = value["contract"] if name == "checkpoint.json" else value
+        assert contract["objective"] == dataclasses.asdict(args.objective)
+    assert all(record["irrelevant"] for record in _metrics(args))
 
 
 def test_sft_defaults_and_explicit_overrides_are_resolved(tmp_path):
