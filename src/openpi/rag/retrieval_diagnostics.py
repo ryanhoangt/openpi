@@ -61,7 +61,7 @@ def _atomic_json(path: Path, value):
     temporary.replace(path)
 
 
-def _datasets(memory: DemonstrationMemory) -> dict[str, LiberoDataset]:
+def load_memory_datasets(memory: DemonstrationMemory) -> dict[str, LiberoDataset]:
     model = Pi0Config(**memory.metadata["model_config"])
     manifest = SplitManifest.load(memory.directory / "split.json")
     stats = load_norm_stats(memory.directory, manifest=manifest)
@@ -159,25 +159,7 @@ def export_episode(args, memory, dataset, episode, encoder, retriever, *, device
             indices.append(selected)
             scores.append(similarity.numpy())
         keys.extend(query.float().cpu().numpy())
-    candidate_indices = sorted({index for row in indices for index in row})
-    candidate_images, candidate_actions, candidate_masks, candidate_sources = [], [], [], []
-    with safe_open(memory.directory / record["file"], framework="pt", device="cpu") as shard:
-        for index in candidate_indices:
-            source = record["sources"][index]
-            ref = EpisodeRef(**source["episode"])
-            sample = dataset[dataset.episode_frames(ref)[source["frame_id"]]]
-            if dataclasses.asdict(sample.source) != source:
-                raise ValueError("Raw demonstration frame identity mismatch")
-            action = shard.get_slice("actions")[index].float().numpy()
-            mask = shard.get_slice("action_mask")[index].numpy()
-            if not np.array_equal(mask, sample.action_mask) or not np.allclose(
-                action[mask], sample.actions[mask], rtol=1e-5, atol=1e-6
-            ):
-                raise ValueError("Raw demonstration actions differ from the memory")
-            candidate_images.append(sample_views(sample))
-            candidate_actions.append(np.where(mask, action, 0))
-            candidate_masks.append(mask)
-            candidate_sources.append(source)
+    candidates, candidate_sources = candidate_snapshots(memory, dataset, record, indices)
     metadata = {
         "schema_version": 1,
         "kind": "pi05_dataset_retrieval",
@@ -203,14 +185,39 @@ def export_episode(args, memory, dataset, episode, encoder, retriever, *, device
         "queries": np.stack(keys),
         "topk_indices": np.asarray(indices, dtype=np.int64),
         "topk_scores": np.stack(scores),
+        **candidates,
+    }
+
+
+def candidate_snapshots(memory, dataset, record, indices):
+    candidate_indices = sorted({index for row in indices for index in row})
+    candidate_images, candidate_actions, candidate_masks, candidate_sources = [], [], [], []
+    with safe_open(memory.directory / record["file"], framework="pt", device="cpu") as shard:
+        for index in candidate_indices:
+            source = record["sources"][index]
+            ref = EpisodeRef(**source["episode"])
+            sample = dataset[dataset.episode_frames(ref)[source["frame_id"]]]
+            if dataclasses.asdict(sample.source) != source:
+                raise ValueError("Raw demonstration frame identity mismatch")
+            action = shard.get_slice("actions")[index].float().numpy()
+            mask = shard.get_slice("action_mask")[index].numpy()
+            if not np.array_equal(mask, sample.action_mask) or not np.allclose(
+                action[mask], sample.actions[mask], rtol=1e-5, atol=1e-6
+            ):
+                raise ValueError("Raw demonstration actions differ from the memory")
+            candidate_images.append(sample_views(sample))
+            candidate_actions.append(np.where(mask, action, 0))
+            candidate_masks.append(mask)
+            candidate_sources.append(source)
+    return {
         "candidate_indices": np.asarray(candidate_indices, dtype=np.int64),
         "candidate_images": np.stack(candidate_images),
         "candidate_actions": np.stack(candidate_actions),
         "candidate_action_mask": np.stack(candidate_masks),
-    }
+    }, candidate_sources
 
 
-def _load_encoder(args, memory, device):
+def load_retrieval_models(args, memory, device):
     identity = memory.identity
     expected = {
         "model.safetensors": identity.retriever_weights_sha256,
@@ -258,7 +265,7 @@ def _load_encoder(args, memory, device):
 def run_export(args: ArgsConfig) -> dict:
     """Resume atomically published episode snapshots; never modify policy/training artifacts."""
     memory = DemonstrationMemory.load(args.memory_path)
-    datasets = _datasets(memory)
+    datasets = load_memory_datasets(memory)
     episodes = select_episodes(args, memory, datasets)
     settings = {
         name: getattr(args, name)
@@ -313,7 +320,7 @@ def run_export(args: ArgsConfig) -> dict:
                     logger.info("Skipping completed %s", episode)
                     continue
                 if encoder is None:
-                    encoder, retriever = _load_encoder(args, memory, device)
+                    encoder, retriever = load_retrieval_models(args, memory, device)
                 payload = export_episode(
                     args,
                     memory,

@@ -8,6 +8,18 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
 ACTION_NAMES = ["x", "y", "z", "roll", "pitch", "yaw", "gripper"]
+ROLLOUT_KIND = "pi05_rollout_retrieval_recomputed"
+CACHE_KINDS = {"pi05_dataset_retrieval", ROLLOUT_KIND}
+
+
+def task_key(entry):
+    if "rollout" in entry:
+        return entry["rollout"]["task_suite_name"], entry["rollout"]["task_id"]
+    return entry["episode"]["dataset_id"], entry["episode"]["task_id"]
+
+
+def episode_id(entry):
+    return entry["rollout"]["trial_id"] if "rollout" in entry else entry["episode"]["episode_id"]
 
 
 def resolve_path(value):
@@ -29,8 +41,8 @@ def discover_runs(root):
 def read_run(directory):
     directory = resolve_path(directory)
     manifest = json.loads((directory / "manifest.json").read_text())
-    if manifest.get("schema_version") != 1 or manifest.get("kind") != "pi05_dataset_retrieval":
-        raise ValueError("Expected a pi05 dataset-retrieval cache")
+    if manifest.get("schema_version") != 1 or manifest.get("kind") not in CACHE_KINDS:
+        raise ValueError("Expected a pi05 dataset or recomputed rollout retrieval cache")
     entries = []
     for entry in manifest["entries"]:
         name = entry["file"]
@@ -51,7 +63,7 @@ def read_episode(path, expected_sha256, fingerprint):
         metadata = json.loads(cache["metadata_json"].item())
     if (
         metadata.get("schema_version") != 1
-        or metadata.get("kind") != "pi05_dataset_retrieval"
+        or metadata.get("kind") not in CACHE_KINDS
         or metadata.get("fingerprint") != fingerprint
     ):
         raise ValueError("Episode cache identity mismatch")
@@ -78,14 +90,18 @@ def read_episode(path, expected_sha256, fingerprint):
         or len(metadata["candidate_sources"]) != c
     ):
         raise ValueError("Invalid retrieval ranking/frame arrays")
+    rollout = metadata["kind"] == ROLLOUT_KIND
     for name, count in (("query", n), ("candidate", c)):
-        images, actions, mask = (result[f"{name}_{suffix}"] for suffix in ("images", "actions", "action_mask"))
+        images = result[f"{name}_images"]
+        if images.ndim != 5 or images.shape[:2] != (count, 2) or images.shape[-1] != 3 or images.dtype != np.uint8:
+            raise ValueError("Invalid camera arrays")
+        if rollout and name == "query":
+            if "query_actions" in result or "query_action_mask" in result:
+                raise ValueError("Recomputed video queries cannot contain query ground-truth actions")
+            continue
+        actions, mask = (result[f"{name}_{suffix}"] for suffix in ("actions", "action_mask"))
         if (
-            images.ndim != 5
-            or images.shape[:2] != (count, 2)
-            or images.shape[-1] != 3
-            or images.dtype != np.uint8
-            or actions.ndim != 3
+            actions.ndim != 3
             or actions.shape[0] != count
             or actions.shape[-1] != 32
             or mask.shape != actions.shape
@@ -93,9 +109,19 @@ def read_episode(path, expected_sha256, fingerprint):
             or not np.isfinite(actions[mask]).all()
         ):
             raise ValueError("Invalid camera/action arrays")
-    if result["query_actions"].shape[1:] != result["candidate_actions"].shape[1:]:
+    if not rollout and result["query_actions"].shape[1:] != result["candidate_actions"].shape[1:]:
         raise ValueError("Query/demo action horizons differ")
-    query_episode = metadata["query_episode"]
+    query_episode = metadata["retrieval_task"] if rollout else metadata["query_episode"]
+    if rollout and (
+        metadata.get("is_original_retrieval_trace") is not False
+        or metadata.get("excluded_query_episode") is not False
+        or result["simulator_steps"].shape != frames.shape
+        or not np.issubdtype(result["simulator_steps"].dtype, np.integer)
+        or not np.all(result["simulator_steps"] - frames == result["simulator_steps"][0] - frames[0])
+        or (result["simulator_steps"] < frames).any()
+        or (frames >= metadata["rollout"]["control_steps"]).any()
+    ):
+        raise ValueError("Invalid recomputed rollout provenance/frame alignment")
     for source in metadata["candidate_sources"]:
         episode = source["episode"]
         if (

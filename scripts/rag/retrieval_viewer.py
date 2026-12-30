@@ -1,4 +1,4 @@
-"""CPU dataset-retrieval explorer adapted from RA-VLA's offline viewer layout."""
+"""CPU retrieval explorer for dataset observations and recomputed rollouts."""
 
 import argparse
 from pathlib import Path
@@ -39,7 +39,7 @@ def timeline(episode, query):
         alt.Chart(long)
         .mark_line(point=True)
         .encode(
-            x=alt.X("frame:Q", title="Dataset frame"),
+            x=alt.X("frame:Q", title="Video frame" if "rollout" in episode["metadata"] else "Dataset frame"),
             y=alt.Y("score:Q", scale=alt.Scale(zero=False), title="Cosine similarity"),
             color="rank:N",
             tooltip=["frame:Q", "rank:N", alt.Tooltip("score:Q", format=".5f"), "top1_memory:Q"],
@@ -73,28 +73,37 @@ def main():
     args = parser.parse_args()
     st.set_page_config(page_title="RA-pi05 retrieval explorer", page_icon="🔎", layout="wide")
     st.title("RA-pi05 retrieval explorer")
-    st.caption("Compare dataset observations with demonstrations ranked by the fixed retriever.")
+    st.caption("Compare dataset or rollout observations with demonstrations ranked by the fixed retriever.")
     with st.sidebar:
-        st.header("Dataset query selection")
+        st.header("Query selection")
         root = st.text_input("Cache directory", args.cache_root)
         if st.button("Refresh caches"):
             load_run.clear()
             load_episode.clear()
         directories = data.discover_runs(root)
         if not directories:
-            st.info("No dataset-retrieval caches found. Run precompute_retrieval.py first.")
+            st.info("No dataset-retrieval caches or rollout caches found. Run a retrieval precompute script first.")
             st.stop()
         directory = st.selectbox("Cache / partition", directories, format_func=lambda value: Path(value).name)
         run = load_run(directory, data.file_token(Path(directory) / "manifest.json"))
         entries = run["entries"]
+        rollout = run["manifest"]["kind"] == data.ROLLOUT_KIND
+        if rollout:
+            outcome = st.radio("Outcome", ["All", "Success", "Failure"], horizontal=True)
+            if outcome != "All":
+                entries = [e for e in entries if e["rollout"]["success"] == (outcome == "Success")]
         if not entries:
-            st.info("No completed episode snapshots yet. Refresh after precompute publishes one.")
+            st.info(
+                "No cached trials match this outcome."
+                if rollout and outcome != "All"
+                else "No completed episode snapshots yet. Refresh after precompute publishes one."
+            )
             st.stop()
-        tasks = {(e["episode"]["dataset_id"], e["episode"]["task_id"]): e["prompt"] for e in entries}
+        tasks = {data.task_key(e): e["prompt"] for e in entries}
         task = st.selectbox("Task", sorted(tasks), format_func=lambda t: f"{t[0]} · {t[1]}: {tasks[t]}")
-        selected = [e for e in entries if (e["episode"]["dataset_id"], e["episode"]["task_id"]) == task]
-        by_episode = {entry["episode"]["episode_id"]: entry for entry in selected}
-        episode_id = st.selectbox("Episode", list(by_episode))
+        selected = [e for e in entries if data.task_key(e) == task]
+        by_episode = {data.episode_id(entry): entry for entry in selected}
+        episode_id = st.selectbox("Trial" if rollout else "Episode", list(by_episode))
         entry = by_episode[episode_id]
         camera = st.radio("Camera", ["Both", "External", "Wrist"], horizontal=True)
         st.caption(f"{len(entries)} cached episodes · {run['manifest']['status']}")
@@ -117,11 +126,24 @@ def main():
             key=f"display_k_{available_k}",
         )
     st.subheader(metadata["prompt"])
-    st.caption(f"{metadata['partition']} · episode {episode_id} · complete query episode excluded from candidates")
-    st.info(
-        f"Offline dataset retrieval · diagnostic top-{available_k}. Policy K is unchanged. "
-        "The score gap is cosine top-1 minus top-2, separate from the adherence loss."
-    )
+    if rollout:
+        memory_task = metadata["retrieval_task"]
+        status = "success" if metadata["rollout"]["success"] else "failure"
+        st.caption(
+            f"{task[0]} · benchmark task {task[1]} · trial {episode_id} · {status} · "
+            f"memory {memory_task['dataset_id']} / task {memory_task['task_id']}"
+        )
+        st.info(
+            f"Retrieval recomputed from compressed MP4 · diagnostic top-{available_k}. "
+            "These rankings may differ from the original evaluation. "
+            "Generated and executed policy actions are unavailable in this cache."
+        )
+    else:
+        st.caption(f"{metadata['partition']} · episode {episode_id} · complete query episode excluded from candidates")
+        st.info(
+            f"Offline dataset retrieval · diagnostic top-{available_k}. Policy K is unchanged. "
+            "The score gap is cosine top-1 minus top-2, separate from the adherence loss."
+        )
     navigation = st.columns([1, 7, 1])
     navigation[0].button(
         "← Previous",
@@ -147,7 +169,7 @@ def main():
     scores, indices = episode["topk_scores"][query], episode["topk_indices"][query]
     metrics = st.columns(4)
     metrics[0].metric("Query", f"{query + 1} / {count}")
-    metrics[1].metric("Dataset frame", frame)
+    metrics[1].metric("Video frame" if rollout else "Dataset frame", frame)
     metrics[2].metric("Top-1 similarity", f"{scores[0]:.5f}")
     metrics[3].metric("Top-1 - top-2", f"{scores[0] - scores[1]:.5f}" if available_k > 1 else "N/A")
     left, right = st.columns(2)
@@ -155,12 +177,17 @@ def main():
         st.subheader("Query observation")
         st.image(
             data.paired_views(episode["query_images"][query], camera),
-            caption=f"Episode {episode_id} · frame {frame} · {camera.lower()}",
+            caption=f"{'Trial' if rollout else 'Episode'} {episode_id} · frame {frame} · {camera.lower()}",
             use_container_width=True,
         )
     with right:
         st.subheader("Retrieval across the episode")
         timeline(episode, query)
+    if rollout:
+        st.caption(f"Video frame {frame} · simulator step {int(episode['simulator_steps'][query])}")
+        if st.checkbox("Show rollout video"):
+            fps = metadata.get("video_fps")
+            st.video(metadata["video_path"], start_time=int(frame / fps) if fps else 0)
     st.subheader("Ranked demonstrations")
     st.caption("Each card shows the source observation. The action chunk starts at that source frame.")
     for start in range(0, int(display_k), 3):
@@ -179,7 +206,7 @@ def main():
             "Train-only normalized demonstration actions; padded timesteps are hidden. These are not policy predictions."
         )
         st.line_chart(action_frame, use_container_width=True)
-        if st.checkbox("Compare with query ground-truth actions"):
+        if not rollout and st.checkbox("Compare with query ground-truth actions"):
             target = np.where(episode["query_action_mask"][query], episode["query_actions"][query], np.nan)
             dimension = st.selectbox("Action dimension", list(range(7)), format_func=lambda i: data.ACTION_NAMES[i])
             st.line_chart(pd.DataFrame({"retrieved": values[:, dimension], "query target": target[:, dimension]}))

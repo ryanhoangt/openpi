@@ -178,3 +178,89 @@ def test_single_query_and_single_candidate(viewer_cache, monkeypatch):
     assert not app.error
     assert not app.slider
     assert _widget(app, "metric", "Top-1 - top-2").value == "N/A"
+
+
+@pytest.fixture
+def rollout_cache(viewer_cache):
+    manifest_path = viewer_cache / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["kind"] = data.ROLLOUT_KIND
+    for i, entry in enumerate(manifest["entries"]):
+        path = viewer_cache / entry["file"]
+        with np.load(path, allow_pickle=False) as cache:
+            payload = dict(cache)
+        metadata = json.loads(payload.pop("metadata_json").item())
+        source = metadata.pop("query_episode")
+        rollout = {
+            "task_suite_name": "libero_10",
+            "task_id": source["task_id"] + 5,
+            "trial_id": source["episode_id"],
+            "success": i == 1,
+            "control_steps": 11,
+        }
+        retrieval_task = {key: source[key] for key in ("dataset_id", "task_id")}
+        metadata.update(
+            kind=data.ROLLOUT_KIND,
+            rollout=rollout,
+            retrieval_task=retrieval_task,
+            excluded_query_episode=False,
+            is_original_retrieval_trace=False,
+        )
+        payload.pop("query_actions")
+        payload.pop("query_action_mask")
+        payload["simulator_steps"] = payload["frame_indices"] + 10
+        np.savez_compressed(path, metadata_json=np.array(json.dumps(metadata)), **payload)
+        entry.pop("episode")
+        entry.update(
+            rollout=rollout, retrieval_task=retrieval_task, sha256=hashlib.sha256(path.read_bytes()).hexdigest()
+        )
+    manifest_path.write_text(json.dumps(manifest))
+    return viewer_cache
+
+
+def test_rollout_reader_keeps_benchmark_and_memory_tasks_distinct(rollout_cache):
+    run = data.read_run(rollout_cache)
+    entry = run["entries"][0]
+    assert data.task_key(entry) == ("libero_10", 5)
+    assert data.episode_id(entry) == 0
+    episode = _episode(rollout_cache)
+    assert episode["metadata"]["retrieval_task"]["task_id"] == 0
+    assert "query_actions" not in episode
+    np.testing.assert_array_equal(episode["simulator_steps"], [10, 15, 20])
+
+
+def test_rollout_viewer_navigation_outcome_and_no_query_actions(rollout_cache, monkeypatch):
+    app_test = pytest.importorskip("streamlit.testing.v1").AppTest
+    monkeypatch.setattr(sys, "argv", ["retrieval_viewer.py", "--cache-root", str(rollout_cache)])
+    app = app_test.from_file(str(Path(__file__).with_name("retrieval_viewer.py"))).run(timeout=45)
+    assert not app.exception
+    assert not app.error
+
+    assert any("recomputed from compressed MP4" in item.value for item in app.info)
+    assert all(item.label != "Compare with query ground-truth actions" for item in app.checkbox)
+    _widget(app, "button", "Next →").click().run()
+    assert _widget(app, "metric", "Video frame").value == "5"
+    _widget(app, "radio", "Camera").set_value("Wrist").run()
+    _widget(app, "selectbox", "Trial").select(1).run()
+    assert app.session_state["query"] == 0
+    _widget(app, "radio", "Outcome").set_value("Success").run()
+    assert _widget(app, "selectbox", "Trial").value == 1
+    _widget(app, "radio", "Outcome").set_value("Failure").run()
+    assert _widget(app, "selectbox", "Trial").value == 0
+    assert not app.exception
+    assert not app.error
+
+
+def test_rollout_outcome_without_cached_matches(rollout_cache, monkeypatch):
+    app_test = pytest.importorskip("streamlit.testing.v1").AppTest
+    path = rollout_cache / "manifest.json"
+    manifest = json.loads(path.read_text())
+    for entry in manifest["entries"]:
+        entry["rollout"]["success"] = False
+    path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(sys, "argv", ["retrieval_viewer.py", "--cache-root", str(rollout_cache)])
+    app = app_test.from_file(str(Path(__file__).with_name("retrieval_viewer.py"))).run(timeout=45)
+    _widget(app, "radio", "Outcome").set_value("Success").run()
+    assert not app.exception
+    assert not app.error
+    assert any("No cached trials match this outcome" in item.value for item in app.info)
