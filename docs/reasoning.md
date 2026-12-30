@@ -1,14 +1,15 @@
 # Modular reasoning: contracts and implementation units
 
-Steps 1 and 2 are implemented. Step 1 provides portable input/output contracts
+Steps 1–3 are implemented. Step 1 provides portable input/output contracts
 in `src/openpi/reasoning/contracts.py`, using only the Python standard library.
 Step 2 adds a CPU pair exporter/reader in `src/openpi/reasoning/pairs.py`, using
-the existing NumPy and Pillow dependencies. These units do not load a model,
-run inference, provide grounding hints, or change RA-VLA training/serving.
+the existing NumPy and Pillow dependencies. Step 3 adds versioned prompt recipes,
+full-message previews and trace parsing. These units do not load a model, call
+a VLM, provide grounding hints, or change RA-VLA training/serving.
 
 ## Implementation sequence
 
-Each row is intended to be a separately reviewable commit. Steps 1 and 2 are
+Each row is intended to be a separately reviewable commit. Steps 1–3 are
 implemented; the remaining rows describe future work, not existing CLI/API
 functionality.
 
@@ -115,6 +116,132 @@ For training, export from the **train** retrieval cache with its existing
 train-only normalization/support protocol. LIBERO-10 exports remain evaluation
 or exploratory prompt-development data under the held-out task protocol.
 
+## Prompt recipes and preview (step 3)
+
+`src/openpi/reasoning/prompts.py` uses only the standard library. Built-in recipe
+definitions are packaged JSON files under `src/openpi/reasoning/recipes/`:
+
+- `current_only_v1`: sends the instruction and CURRENT views only, even if the
+  original pair also has references. It requests the same trace schema but asks
+  for `visual_delta="No reference observation supplied."`.
+- `differential_v1`: sends labeled REFERENCE views followed by CURRENT views.
+  It accepts references at different stages of progress and asks for the next
+  achievable effect/action in CURRENT. It also supports explicitly labeled
+  history references, without implementing memory retrieval or counting.
+
+The recipes request concise English guidance based on visible evidence, object-
+or camera-relative spatial relationships, constraints and uncertainty. A single
+reference image is not assumed to reveal a complete skill or destination. No
+query action, future frame, phase label, retrieval score or dataset/source ID is
+inserted into the VLM's text. Source identities remain in debug metadata.
+
+Create a portable preview on 20 actual pairs, at most two per query episode:
+
+```bash
+PYTHONPATH=src .venv-retrieval-viewer/bin/python scripts/reasoning/render_prompts.py \
+  --pairs-dir data/reasoning/pairs/gos_to_long_evaluation_top1 \
+  --output-dir data/reasoning/prompt_previews/libero10_differential_v1 \
+  --recipe differential_v1 --model-id preview-only
+```
+
+Repeat with `--recipe current_only_v1` and a fresh output directory to compare
+the same selected pairs. Defaults are `--max-requests 20` and
+`--max-queries-per-episode 2`; the existing 10-episode cache yields two samples
+from every task. The selection uses the first eligible cached queries and is
+not a phase-balanced or random sample.
+
+`--model-id` is required to make the configured identity explicit. `preview-only`
+is a placeholder, not a model invocation. Optional `--model-revision`,
+`--endpoint`, `--run-id`, `--max-new-tokens`, `--temperature` and `--seed` populate
+the saved run config without contacting a server. Choosing a real model or
+changing that config later requires re-rendering to update provenance hashes.
+
+```text
+libero10_differential_v1/
+  manifest.json
+  config.json
+  recipe.json                       # Resolved recipe definition
+  source/pairs_manifest.json         # Exact input-manifest snapshot
+  images/<sha256>.png                # Unchanged selected-pair image bytes
+  requests/<original_pair_index>/
+    request.json                    # Original ReasoningRequest
+    prompt.json                     # Exact typed client messages
+    prompt.txt                      # Readable transcript and image markers
+```
+
+The preview copies every selected pair's images so human reviewers can inspect
+the original context. Therefore both previews can contain the same 70 archived
+image files, while the **current-only prompt itself has only two ImageParts**.
+Backends must send only the parts in `prompt.json`, not all images in
+`request.json`. The `[IMAGE ...]` lines in `prompt.txt` are debug annotations,
+not literal text to send to the model. Image URIs resolve relative to the preview
+directory; selected requests, prompts and images remain inspectable after moving
+that directory. The source-manifest snapshot is provenance, not a copy of the
+entire original dataset/pair bundle. No response or trace is fabricated.
+
+To extend a recipe, copy its JSON file and pass `--recipe /path/to/custom.json`.
+Text uses `string.Template` placeholders; inserted instruction text is JSON-
+quoted and is never interpolated again. The loader checks all placeholders:
+
+| Template | Placeholders |
+| --- | --- |
+| `system_template` | `$trace_schema` |
+| `user_template` | `$instruction_json` |
+| `current_label_template` | `$camera` |
+| `reference_label_template` | `$reference_index`, `$reference_role`, `$camera` |
+
+All listed placeholders are required in their template; the reference template
+may be `null` for current-only recipes. `image_order` is `reference_first` or
+`current_first`; order within each observation follows its declared camera views.
+Updating recipe/version labels is recommended when changing an experiment. Even
+if labels are reused, `RecipeDefinition.identity()` changes when template text,
+image order, output policy, renderer/parser protocol or output schema changes.
+JSON key order/formatting does not change this semantic recipe identity.
+
+## Parse a model response (step 3)
+
+`parse_trace(raw_response, recipe)` accepts one complete JSON object conforming
+to `DifferentialTrace`. It rejects missing required fields/version, unknown or
+duplicate fields, invalid types, non-finite JSON values, partial output, prose
+around JSON and multiple objects. A single complete JSON/untagged Markdown code
+fence is accepted when `output_policy.allow_json_fence` is true. Required fields
+are never repaired or invented. Optional `uncertainty` may be absent or null.
+
+The default raw-response limit is 32,768 Unicode characters, including any
+fence/whitespace. Optional `max_field_characters` and `max_total_characters` apply
+to parsed string values (including uncertainty); the latter sums their lengths,
+excluding JSON syntax. Both default to `null`. These are character checks, not a
+VLM or policy-token budget. Parse/shape validation does not establish that an
+action, visual delta, completion claim, or uncertainty is factually correct;
+that still requires review/evaluation. The current-only sentinel is requested
+by the template, not enforced by a semantic parser.
+
+Use `parse_response` when recording real model output in the future backend:
+
+```python
+from openpi.reasoning.contracts import ReasoningRequest, RenderedPrompt, RunConfig
+from openpi.reasoning.prompts import load_recipe, parse_response
+from pathlib import Path
+
+root = Path("data/reasoning/prompt_previews/libero10_differential_v1")
+request = ReasoningRequest.load(root / "requests/000000/request.json")
+prompt = RenderedPrompt.load(root / "requests/000000/prompt.json")
+config = RunConfig.load(root / "config.json")
+recipe = load_recipe(root / "recipe.json")
+# Supply actual final response text; unit 3 does not call a VLM.
+raw_response = Path("/path/to/model_response.txt").read_text()
+result = parse_response(
+    raw_response, request=request, config=config, prompt=prompt, recipe=recipe,
+)
+```
+
+The helper re-renders and checks the exact recipe/input messages before parsing.
+Caller/provenance errors raise. A format/schema/length error returns a
+`TraceResult(status="invalid")`, retaining the exact raw response and validation
+error. A valid response returns `status="ok"` with the parsed trace. Attempt,
+latency, usage and server-reported IDs are optional keyword arguments. Transport
+failures and actual response logging are backend/runner work in units 4–5.
+
 ## Contract boundaries
 
 `ObservationRef` distinguishes dataset-local episode/frame identities from
@@ -159,9 +286,9 @@ assert DifferentialTrace.load("/tmp/reasoning_trace.json") == trace
 ```
 
 These fields are structured supervision for a robot policy. Step 1 validates
-their types and presence; evaluating visual correctness and parsing raw VLM
-output belong to later units. There are no phase labels or forced same-phase
-constraints, and no fixed character/token budget yet.
+their types/presence; unit 3 handles raw-output parsing and optional character
+limits. Visual correctness requires review/evaluation. There are no phase labels
+or forced same-phase constraints, and no policy-token budget is imposed yet.
 
 ## Configuration and provenance
 
@@ -173,8 +300,9 @@ constraints, and no fixed character/token budget yet.
 - `BackendConfig`: implementation name, endpoint, timeout and an optional
   **environment-variable name** for credentials. There is no API-key value or
   authorization-header field; credential-bearing endpoint URLs are rejected.
-- `PromptRecipe`: recipe ID, version and hash of the template content. Actual
-  template files, prompt rendering and recipe-specific requirements are unit 3.
+- `PromptRecipe`: recipe ID, version and effective template identity. Unit 3
+  hashes the canonical recipe definition together with renderer/parser protocol
+  versions and the trace JSON schema, and checks this identity before rendering.
 - `SamplingConfig`: token budget, temperature, top-p, optional seed and stop
   strings. A seed does not guarantee identical generation across servers.
 - `source_artifacts`: named, hashed inputs such as pair, memory, preprocessing,
@@ -193,7 +321,7 @@ declared image hashes, source identities and all configuration fields, including
 run IDs and URIs. They are provenance fingerprints, not a guarantee of numerical
 determinism or a cross-run cache-sharing policy. Constructors do not read files,
 verify artifact bytes, download media or validate the template against its hash;
-those checks belong to the exporter/backend/runner. `save()` writes an ordinary
+those checks belong to the exporter/renderer/backend/runner. `save()` writes an ordinary
 snapshot, not a concurrent/resumable store (unit 5).
 
 ## Full prompt and response debugging
@@ -256,3 +384,21 @@ independent CPU audit compared every query frame, selected demo source/score
 and every unique PNG's decoded pixels against the original cache. All checks
 passed; see the local bundle's `validation.json`. The generated bundle and audit
 report are git-ignored artifacts, not committed datasets.
+
+Step 3 validation: **162 reasoning tests passed** (106 existing tests and 56
+prompt/parser/preview tests); Ruff lint/format checks passed. Coverage includes
+current-only reference isolation, image ordering and source roles, editable
+recipe identities/placeholders, exact instruction preservation, strict JSON and
+code-fence policies, output limits, malformed/deeply nested responses, raw-text
+and attempt preservation, provenance mismatches, portable CLI previews, selected
+image checksums and refusal to overwrite existing previews. The core prompt
+module and packaged recipes also import with site packages disabled.
+
+Real previews under `data/reasoning/prompt_previews/libero10_differential_v1`
+and `libero10_current_only_v1` use the **same 20 query IDs across 10 tasks**.
+Each archives 70 original-pair PNGs for review; differential messages contain
+four images per request, and current-only messages contain two current images.
+Both previews passed full-message round trips, artifact hash checks and recipe/
+config identity checks. Reports are in each preview's `validation.json`.
+These are input previews only: **no VLM was called and no actual traces or
+task-success results were produced**.

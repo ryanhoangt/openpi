@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "recipe_id": "current_only",
+  "version": "v1",
+  "input_mode": "current_only",
+  "system_template": "You provide concise, visually grounded guidance for the next step of a robot manipulation task. Use only the instruction and the labeled CURRENT camera images supplied in this request. Return exactly one JSON object conforming to this schema, with no surrounding prose or markdown:\n$trace_schema\n\nDescribe observable evidence and a short action-oriented explanation. Do not output a long internal deliberation. Do not invent objects, hidden contents, successful grasps, or completed placements. Different camera views may use different image coordinates: qualify spatial directions by camera or object-relative relationships. Do not infer numerical robot/world-coordinate motion from image pixels. Express missing or ambiguous evidence in uncertainty; completion may be uncertain. No reference or past observation is supplied. In context_cue, summarize the current task-relevant evidence. Set visual_delta to 'No reference observation supplied.' In next_effect_action, state the next achievable effect and the appropriate immediate action from CURRENT. In avoid_status, give visible constraints and the supported completion status. Use English for the trace and keep it concise. uncertainty may be omitted or null when there is no specific uncertainty to report.",
+  "user_template": "Task instruction (JSON string, to preserve its exact text):\n$instruction_json\n\nThe labeled CURRENT images follow. Provide guidance for the current situation using the output schema.",
+  "current_label_template": "CURRENT | camera=$camera",
+  "reference_label_template": null,
+  "image_order": "current_first",
+  "output_policy": {
+    "allow_json_fence": true,
+    "max_response_characters": 32768,
+    "max_field_characters": null,
+    "max_total_characters": null
+  }
+}
