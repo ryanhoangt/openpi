@@ -61,8 +61,18 @@ def write_preview(args):
             mode="offline",
             model=ModelIdentity(model_id=args.model_id, revision=args.model_revision),
             prompt=recipe.identity(),
-            backend=BackendConfig(endpoint=args.endpoint),
-            sampling=SamplingConfig(max_new_tokens=args.max_new_tokens, temperature=args.temperature, seed=args.seed),
+            backend=BackendConfig(
+                endpoint=args.endpoint,
+                timeout_seconds=getattr(args, "timeout_seconds", 60.0),
+                api_key_env=getattr(args, "api_key_env", None),
+            ),
+            sampling=SamplingConfig(
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                top_p=getattr(args, "top_p", 1.0),
+                seed=args.seed,
+                stop=getattr(args, "stop", ()),
+            ),
             source_artifacts=(
                 _artifact(root, "pairs_manifest", source_copy),
                 _artifact(root, "recipe_definition", root / "recipe.json"),
@@ -143,9 +153,13 @@ def main():
     )
     parser.add_argument("--model-revision")
     parser.add_argument("--endpoint")
+    parser.add_argument("--timeout-seconds", type=float, default=60.0)
+    parser.add_argument("--api-key-env", help="Environment-variable NAME only; credential values are not logged")
     parser.add_argument("--run-id")
     parser.add_argument("--max-new-tokens", type=int, default=512)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--stop", nargs="+", default=[])
     parser.add_argument("--seed", type=int)
     parser.add_argument("--max-requests", type=int, default=20)
     parser.add_argument("--max-queries-per-episode", type=int, default=2)

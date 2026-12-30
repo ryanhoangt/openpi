@@ -1,15 +1,16 @@
 # Modular reasoning: contracts and implementation units
 
-Steps 1–3 are implemented. Step 1 provides portable input/output contracts
+Steps 1–4 are implemented. Step 1 provides portable input/output contracts
 in `src/openpi/reasoning/contracts.py`, using only the Python standard library.
 Step 2 adds a CPU pair exporter/reader in `src/openpi/reasoning/pairs.py`, using
 the existing NumPy and Pillow dependencies. Step 3 adds versioned prompt recipes,
-full-message previews and trace parsing. These units do not load a model, call
-a VLM, provide grounding hints, or change RA-VLA training/serving.
+full-message previews and trace parsing. Step 4 adds an HTTP VLM client and a
+small synchronous smoke runner. No unit loads model weights locally or changes
+RA-VLA training/serving. Grounding hints remain deferred.
 
 ## Implementation sequence
 
-Each row is intended to be a separately reviewable commit. Steps 1–3 are
+Each row is intended to be a separately reviewable commit. Steps 1–4 are
 implemented; the remaining rows describe future work, not existing CLI/API
 functionality.
 
@@ -152,8 +153,10 @@ not a phase-balanced or random sample.
 
 `--model-id` is required to make the configured identity explicit. `preview-only`
 is a placeholder, not a model invocation. Optional `--model-revision`,
-`--endpoint`, `--run-id`, `--max-new-tokens`, `--temperature` and `--seed` populate
-the saved run config without contacting a server. Choosing a real model or
+`--endpoint`, `--run-id`, `--max-new-tokens`, `--temperature`, `--top-p`, `--stop`
+and `--seed` populate the saved run config without contacting a server.
+`--timeout-seconds` sets the HTTP socket timeout, and `--api-key-env` names an
+optional credential environment variable without storing its value. Choosing a real model or
 changing that config later requires re-rendering to update provenance hashes.
 
 ```text
@@ -240,7 +243,164 @@ Caller/provenance errors raise. A format/schema/length error returns a
 `TraceResult(status="invalid")`, retaining the exact raw response and validation
 error. A valid response returns `status="ok"` with the parsed trace. Attempt,
 latency, usage and server-reported IDs are optional keyword arguments. Transport
-failures and actual response logging are backend/runner work in units 4–5.
+failures and actual response logging are handled by unit 4 below; batch retry/
+resume remains unit 5.
+
+## VLM HTTP client and smoke inference (step 4)
+
+`OpenAICompatibleBackend` in `src/openpi/reasoning/backend.py` makes one
+non-streaming `POST <endpoint>/chat/completions` per call. It uses Python's
+standard HTTP library and loads no model weights or model SDK. Pillow verifies
+RGB PNG/JPEG bytes when preparing image inputs. The model ID, endpoint, timeout
+and sampling settings come from the existing `RunConfig`.
+
+Messages preserve every rendered text/image part in order. Images are embedded
+as base64 data URIs containing the original encoded bytes after checksum/format/
+dimension checks; a remote VLM server needs no dataset mount or file access.
+The wire payload explicitly sets model, max_tokens, temperature, top_p, n=1 and
+stream=false, plus seed/stop when configured. There is no implicit JSON-guided
+decoder, provider-specific reasoning option, image recompression or auto-retry.
+
+`ReasoningBackend` is a protocol, and image access is a callable
+`ImageView -> bytes`. Offline callers can use `directory_image_loader(root)`;
+future online inference can supply an in-memory loader with the same interface.
+The transport declines redirects and does not use environment HTTP proxies.
+Use an endpoint directly reachable from the client, or a local SSH tunnel.
+TLS verification uses the standard-library defaults.
+
+Successful API envelopes are parsed using the step-3 recipe. `status="ok"`
+means a structurally valid trace with finish_reason=stop; it does not establish
+visual correctness. Malformed trace text, missing text or non-stop finish reasons
+(including length truncation, even with complete-looking JSON) produce
+`status="invalid"`. HTTP errors, timeouts, disconnections and malformed API
+envelopes produce `status="error"`. Unknown usage stays null. Server-reported
+model and response IDs are retained when supplied, without treating a returned
+model ID as proof of the actual loaded weights.
+
+### Host vLLM on a different GPU server
+
+This is an example with Qwen2.5-VL-7B-Instruct, not a claim of tested GPU model
+quality or a hardware-independent memory requirement. Choose a GPU/model setup
+that fits. The commands below pin a CUDA-12.8-compatible stack for the observed
+driver 570.133.20. Run in a separate environment on the GPU server:
+
+```bash
+uv venv --python 3.12 .venv-vllm-cu128
+uv pip install --python .venv-vllm-cu128/bin/python \
+  'vllm==0.11.0' 'transformers==4.55.2' --torch-backend=cu128
+.venv-vllm-cu128/bin/vllm --version
+uv pip freeze --python .venv-vllm-cu128/bin/python > vllm-environment.txt
+
+.venv-vllm-cu128/bin/vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
+  --host 0.0.0.0 --port 8002 \
+  --max-model-len 8192 --max-num-seqs 1 \
+  --limit-mm-per-prompt '{"image":4,"video":0}' \
+  --generation-config vllm
+```
+
+Do not install an unpinned latest vLLM on this driver: the observed vLLM 0.36.0
+environment resolved PyTorch 2.14.0+cu130 / CUDA runtime 13.0 and failed during
+torch.cuda.init() with `found version 12080`. That number is the CUDA driver API
+version (12.8), not the NVIDIA driver package version. Pinning only PyTorch is
+insufficient because vLLM's compiled CUDA extensions must match its PyTorch/
+CUDA build. The v0.11.0 upstream Dockerfile uses CUDA 12.8.1 and its CUDA
+requirements pin PyTorch 2.8.0; the command selects PyTorch's cu128 wheels too.
+The Transformers pin avoids installing the newer v5 API into this older vLLM.
+This serving environment is independent of OpenPI's training environments.
+
+Run GPU checks inside an actual GPU allocation, not on a login host:
+
+```bash
+srun --jobid=YOUR_GPU_JOB --overlap -n1 -c1 --mem=4G \
+  .venv-vllm-cu128/bin/python -c \
+  'import torch; torch.cuda.init(); print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))'
+```
+
+Driver troubleshooting should be distinguished from model startup/memory
+checks. If the GPU already has other processes, the default vLLM memory
+reservation can exceed free VRAM even after CUDA compatibility is fixed. Check
+current usage before starting another model; do not stop existing processes as
+part of this installation procedure.
+
+Four image slots cover the current top-1 differential recipe. Top-2 references
+would need six slots for two-camera observations. `--generation-config vllm`
+uses vLLM defaults rather than inheriting the checkpoint's generation_config.
+The client cannot verify every server default; transport logs say so explicitly.
+Record the server environment and launch arguments for experiments. To pin a
+checkpoint revision, pass `--revision REV` to vLLM and the matching
+`--model-revision REV` to the preview CLI; the client flag alone does not change
+the remote checkpoint. Configuration guidance is based on the official
+[vLLM Qwen2.5-VL recipe](https://docs.vllm.ai/projects/recipes/en/stable/Qwen/Qwen2.5-VL.html),
+[multimodal API docs](https://docs.vllm.ai/en/stable/features/multimodal_inputs/),
+and [serving arguments](https://docs.vllm.ai/en/stable/cli/serve/).
+
+Check readiness from the client host (worker-0 when using allocation 72186):
+
+```bash
+curl http://VLLM_SERVER:8002/v1/models
+```
+
+Replace VLLM_SERVER with the GPU server's reachable hostname/IP. If using an SSH
+tunnel, open it on the host running the client and use its local endpoint.
+
+### Render actual configuration, then make one smoke request
+
+Old `preview-only` configs are deliberately refused. Render a fresh preview with
+the real model ID and API base URL, using the same 20 selected LIBERO queries:
+
+```bash
+srun --jobid=72186 --overlap --ntasks=1 --cpus-per-task=4 --mem=8G \
+  env PYTHONPATH=src OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  .venv-retrieval-viewer/bin/python scripts/reasoning/render_prompts.py \
+  --pairs-dir data/reasoning/pairs/gos_to_long_evaluation_top1 \
+  --output-dir data/reasoning/prompt_previews/libero10_qwen_diff \
+  --recipe differential_v1 --model-id Qwen/Qwen2.5-VL-7B-Instruct \
+  --endpoint http://VLLM_SERVER:8002/v1 --timeout-seconds 120 --seed 42
+
+srun --jobid=72186 --overlap --ntasks=1 --cpus-per-task=4 --mem=8G \
+  env PYTHONPATH=src OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  .venv-retrieval-viewer/bin/python scripts/reasoning/run_smoke.py \
+  --preview-dir data/reasoning/prompt_previews/libero10_qwen_diff \
+  --output-dir data/reasoning/smoke/libero10_qwen_diff_one \
+  --max-requests 1
+```
+
+Then repeat run_smoke with `--max-requests 20` and a fresh output directory.
+For the comparison condition, render `--recipe current_only_v1` into a separate
+preview directory with otherwise matching settings and run the same query set.
+If the server requires authentication, set its key in the client environment
+and pass its variable **name** through `render_prompts.py --api-key-env NAME`.
+Authorization values/headers are not written into config, payload or metadata.
+
+The smoke runner verifies preview/config/recipe/artifact identities and selected
+image bytes before calling the endpoint. It makes sequential calls, persists
+completed attempts, and refuses existing output directories. It does not retry
+or resume; use unit 5 for those capabilities. A complete run can still contain
+invalid/error results. The CLI returns a nonzero exit status if either occurs.
+
+```text
+libero10_qwen_diff_one/
+  manifest.json                    # Progress/counts, source preview, host/job
+  config.json, recipe.json
+  source/, images/                 # Copied inputs; portable debug artifacts
+  requests/<original_pair_index>/
+    request.json, prompt.json, prompt.txt
+    request.body.json              # Exact HTTP JSON bytes, including base64
+    response.body                  # Exact HTTP body, when received
+    model_output.txt               # Verbatim assistant text, when present
+    result.json                    # TraceResult with parsed trace or error
+    trace.json                     # Present only for an accepted trace
+    transport.json                 # Status, finish reason, hashes and timings
+```
+
+On a partial HTTP read, response.body contains the available bytes and result
+records the incomplete-read error. Readable prompt.txt/typed prompt.json stay
+separate from the large wire payload. Transport metadata records only explicit
+nonsecret request headers and a small response-header allowlist. HTTP elapsed
+time excludes image preparation, which is measured separately; it is not a
+server-only model latency measurement. Client messages are still distinct from
+the server's chat template/token sequence. Interruptions retain inputs and
+completed records with status=interrupted; no resume behavior is implied.
 
 ## Contract boundaries
 
@@ -346,10 +506,10 @@ roles. Runners must call them; a deserialized result alone cannot verify
 external input identities. Client messages are not the server's chat-template
 expansion or final model tokens; recording those requires server instrumentation.
 
-The future runner will publish linked request/config/prompt/response records and
-the exact image artifacts. No such request-directory writer or payload replay
-command is implemented in step 1. Step 4 must also record any effective backend
-defaults and image serialization settings it applies.
+The step-4 smoke runner publishes linked request/config/prompt/response records
+and exact image artifacts. Backend payload defaults and image serialization are
+recorded; server-only defaults remain unverified. Larger resumable annotation
+runs remain unit 5.
 
 ## CPU validation
 
@@ -402,3 +562,33 @@ Both previews passed full-message round trips, artifact hash checks and recipe/
 config identity checks. Reports are in each preview's `validation.json`.
 These are input previews only: **no VLM was called and no actual traces or
 task-success results were produced**.
+
+Step 4 validation on **allocation 72186 / worker-0 / 4 CPU / no GPU**:
+**200 reasoning tests passed** (162 existing and 38 backend/smoke tests), with
+Ruff lint/format checks passing. New tests use a real loopback HTTP server for
+multimodal request serialization, exact PNG/JPEG bytes, authentication-header
+handling, API-envelope/trace errors, unknown usage, finish reasons, timeout,
+disconnect/partial reads, redirects, single-attempt behavior, artifact logging
+and interruption handling. No vLLM installation or model SDK was needed.
+
+An additional end-to-end mock-server run used **20 actual LIBERO query pairs
+across 10 tasks per recipe**, making 40 HTTP calls total (80 differential image
+parts and 40 current-only image parts). Request/response bytes, image hashes,
+result provenance and all per-attempt artifact hashes matched. Mock trace text
+is explicitly labeled MOCK and must not be used as research supervision or for
+robot control. No model weights were loaded, and no visual reasoning quality or
+rollout success was measured. Reports:
+
+- `data/reasoning/validation/step4_cpu_72186.xml`
+- `data/reasoning/validation/step4_72186/validation.json`
+- `data/reasoning/validation/step4_72186/{differential,current_only}_v1_smoke/`
+
+CUDA-driver follow-up on GPU allocation **72151 / worker-0 / H100 80 GB**:
+reproduced the CUDA-13/PyTorch driver error in the original `.venv-vllm`.
+Created `.venv-vllm-cu128` with vLLM 0.11.0, PyTorch 2.8.0+cu128 and Transformers
+4.55.2. CUDA initialization, GPU matrix multiplication and the actual vLLM CUDA
+RMSNorm kernel all passed on driver 570.133.20, as did the vLLM CLI version check
+and `uv pip check`. Only small GPU tensors were used; no full VLM was loaded
+because another process was already using about 47 GB of the GPU. The original
+serving/training environments were not modified. Report and dependency snapshot:
+`data/reasoning/validation/vllm_driver_72151/{validation.json,environment.txt}`.
